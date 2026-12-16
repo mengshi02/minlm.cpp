@@ -1,6 +1,8 @@
 # minlm.cpp
 
-A from-scratch C++20 LLM inference engine for learning how local inference works.
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+A from-scratch LLM inference engine for learning how local inference works.
 All engine code lives in `minlm.cpp` and uses only the C++ standard library.
 
 ## Build
