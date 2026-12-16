@@ -2,7 +2,15 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-一个从零实现的 LLM 推理引擎，用于学习本地推理的工作原理。所有引擎代码都位于 `minlm.cpp`，仅使用 C++ 标准库。
+**M**icro **I**nference **N**ode for **L**anguage **M**odels（语言模型微型推理节点）—— 一个面向现代 Agent 与多模态场景的、单文件零依赖系统级推理节点。
+
+仅用 **~3,000 行纯 C++**（只依赖标准库），`minlm.cpp` 便将现代大模型服务引擎的核心架构浓缩进了一个自包含的代码库中：
+
+- **分页 KV 缓存与连续批处理。** 基于块的 KV 内存管理，支持前缀缓存复用（Prefix Caching）、请求抢占（Preemption）以及分块预填充（Chunked Prefill）。
+- **原生零转换权重加载。** 直接解析 Hugging Face 原始权重（支持分片文件与内置 INT8 量化）及 `tokenizer.json`。
+- **多模态与 MoE 架构支持。** 内置纯 CPU 视觉切片编码器（`MiniCPM-V`）以及 Top-K 专家路由分发（`OLMoE`）。
+- **Agent 原生 JSONL 协议。** 支持多路并发复用的有状态 `stdio` 进程间通信，内置多轮会话缓存与原生 `tool_call` / `tool_result` 工具调用闭环。
+
 
 ## 构建
 

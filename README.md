@@ -2,8 +2,14 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A from-scratch LLM inference engine for learning how local inference works.
-All engine code lives in `minlm.cpp` and uses only the C++ standard library.
+**M**icro **I**nference **N**ode for **L**anguage **M**odels — A single-file, zero-dependency, system-level inference node built for modern agentic and multimodal workflows.
+
+In just **~3,000 lines of pure C++** (standard library only), `minlm.cpp` packs the core architecture of a modern LLM serving engine into one self-contained codebase:
+
+- **Paged KV Cache & Continuous Batching.** Block-based KV memory management with prefix caching, preemption, and chunked prefill.
+- **Native Zero-Conversion Loading.** Direct parsing of Hugging Face weights (including sharded files and built-in INT8 quantization) and `tokenizer.json`.
+- **Multimodal & MoE Support.** Pure-CPU visual crop encoding (`MiniCPM-V`) and Top-K expert routing (`OLMoE`).
+- **Agent-Native JSONL Protocol.** Stateful, multiplexed `stdio` IPC supporting multi-turn session caching and native `tool_call` / `tool_result` loops.
 
 ## Build
 
