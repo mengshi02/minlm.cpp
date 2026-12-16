@@ -1,2 +1,296 @@
 # minlm.cpp
-A from-scratch C++ LLM inference engine
+
+A from-scratch C++20 LLM inference engine for learning how local inference works.
+All engine code lives in `minlm.cpp` and uses only the C++ standard library.
+
+## Build
+
+Install CMake 3.16 or newer and a C++20 compiler. Use GCC or Clang on Linux,
+Apple Clang on macOS, or the C++ tools from Visual Studio 2022 on Windows.
+
+Run from the project directory on any of the three platforms.
+
+```sh
+cmake -S . -B build
+cmake --build build --config Release --parallel
+```
+
+The executable is `build/bin/minlm` on Linux and macOS, or
+`build/bin/minlm.exe` on Windows. Use a UTF-8 terminal for multilingual input
+and output. On Windows Command Prompt, run `chcp 65001` before chatting.
+
+## Chat
+
+Point the executable at a local Qwen3-0.6B, OLMoE-1B-7B-0125-Instruct,
+MiniCPM-V-4.7-1B, or MiniCPM5-1B directory. Include `config.json`, `tokenizer.json`, and either
+`model.safetensors` or the SafeTensors index and all its shards. The executable
+selects the model and chat template from the configuration.
+
+```sh
+./build/bin/minlm /path/to/Qwen3-0.6B --temperature 0 --max-tokens 128
+./build/bin/minlm /path/to/OLMoE-1B-7B-0125-Instruct --context 256 --temperature 0 --max-tokens 64
+./build/bin/minlm /path/to/MiniCPM5-1B --context 512 --temperature 0 --max-tokens 128
+```
+
+Enter one message per line. Use `/reset` to clear the conversation and `/quit` to
+exit. The default context is 2,048 tokens. Use `--context` to change it and
+`--threads` to set the number of CPU threads. Prior complete turns are dropped
+when needed to leave room for the reply. Qwen3 chat uses its non-thinking
+template. MiniCPM5-1B uses its non-thinking text template for terminal and
+JSONL chat. A temperature of zero selects greedy decoding. All model weights
+are loaded into RAM. The official OLMoE weights alone take about 13.8 GB.
+
+## Image input
+
+Pass an 8-bit binary RGB PPM (P6) file and a question for single-image generation.
+
+```sh
+./build/bin/minlm /path/to/MiniCPM-V-4.7-1B \
+  --image photo.ppm --prompt "Describe this image." --threads 8 --temperature 0
+```
+
+The CPU encoder uses bicubic resizing and 16x visual downsampling. Images
+larger than 448 × 448 pixels by area can use a thumbnail plus a grid of detail
+crops. `--max-slices` caps the detail crops at 9 by default. Use
+`--max-slices 0` for thumbnail-only inference, or lower the cap if the
+visual tokens and text do not fit the configured context.
+Use JSONL for image follow-up questions.
+
+## JSONL over stdio
+
+Start one `minlm` child process and keep its stdin and stdout open. The model
+loads once. Wait for `{"event":"ready","protocol":1}` before sending requests.
+Use UTF-8 JSON objects, one per line. Read stdout for protocol messages and
+stderr for diagnostics.
+
+```sh
+./build/bin/minlm /path/to/Qwen3-0.6B --stdio --batch-size 4 --context 512
+```
+
+```jsonl
+{"id":"1","method":"generate","session_id":"chat","prompt":"My cat is called Luna.","max_tokens":32}
+{"id":"2","method":"generate","session_id":"chat","prompt":"What is my cat called?"}
+{"id":"3","method":"reset","session_id":"chat"}
+```
+
+Generation emits zero or more `delta` events with a `text` field, followed by
+`done` with `finish_reason` (`eos`, `max_tokens`, or `context_limit`).
+Invalid requests return an `error` event with a `message`; requests whose IDs
+cannot be recovered return `"id":null`. Responses echo the string or numeric
+request `id`. Omit `session_id` for a one-turn request. Reset releases the
+session history and returns a `reset` event.
+
+In stdio mode, `--batch-size` defaults to 1. Set it higher to let independent
+requests share one scheduler and interleave their events. Use distinct request
+IDs to demultiplex stdout. Requests and resets for the same `session_id`
+execute in input order. Stdin EOF drains queued work before exit. Fatal
+inference errors exit the process. `--stdio` and `--batch` are separate modes.
+
+### Tool calls over stdio
+
+Start MiniCPM5-1B in text mode with enough context for tool definitions and results.
+
+```sh
+./build/bin/minlm /path/to/MiniCPM5-1B --stdio --context 2048 --temperature 0
+```
+
+Declare functions on a `generate` request with a session ID. Definitions use
+the `type: "function"` and `function` structure shown below. Definitions
+remain active for the session and can be replaced on a later `generate`
+request when no results are pending.
+
+```jsonl
+{"id":1,"method":"generate","session_id":"weather","prompt":"Call get_weather for Paris, then report the result.","tools":[{"type":"function","function":{"name":"get_weather","description":"Look up weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
+```
+
+The server parses completed MiniCPM5 XML calls and reports them with
+server-assigned IDs. Surrounding answer text still streams as `delta`.
+
+```jsonl
+{"id":1,"event":"tool_call","call_id":"call-1","name":"get_weather","arguments":{"city":"Paris"}}
+{"id":1,"event":"done","finish_reason":"tool_calls"}
+```
+
+Wait for `done`. The caller validates and converts argument strings according
+to the schema, runs the functions and sends one result for every pending call
+in a single request. Use the IDs returned by the server. Result content can be
+a string or JSON value. The server matches IDs and renders results in call order.
+
+```jsonl
+{"id":2,"method":"tool_result","session_id":"weather","results":[{"call_id":"call-1","content":{"temperature_c":17,"conditions":"light rain"}}]}
+```
+
+The model can then answer or issue more tool calls. Both the calls and their
+results are kept in conversation history. An ordinary answer ends with the
+usual `done` event. `reset` clears tool definitions and pending calls.
+Unknown functions, unknown or missing required parameters, malformed XML,
+unexpected result IDs and incomplete result sets return an `error` event.
+The caller owns tool execution and full schema validation.
+
+### Image conversations over stdio
+
+Start MiniCPM-V with `--stdio` and pass the local P6 image path in `image_path`
+on the first request of a new session. Relative paths resolve from the
+minlm process's working directory.
+
+```jsonl
+{"id":1,"method":"generate","session_id":"photo","image_path":"/path/to/photo.ppm","prompt":"What is in this image?"}
+{"id":2,"method":"generate","session_id":"photo","prompt":"What color is it?"}
+{"id":3,"method":"reset","session_id":"photo"}
+```
+
+Follow-up requests reuse the thumbnail and crop embeddings kept in that
+session. The initial image message stays in context as older replies are
+trimmed. Reset releases the session's image and history and allows a different image.
+
+MiniCPM-V stdio also saves each session's evaluated prompt prefix with its
+paged KV and recurrent state. On the next turn it reuses that state if the
+new tokenized prompt starts with the saved prefix. A mismatch after history
+trimming causes a fresh prefill. The cache keeps up to four idle sessions
+and evicts the oldest entries under KV page pressure. Reset releases the
+saved prefix. Use `--no-session-cache` to measure a full-prefill baseline
+with the same image features. With `--stats`, `session_reused_tokens` and
+`session_cache_evictions` report decoder prefix reuse and eviction.
+`image_encodes` counts encoded images across requests. `image_crops` counts
+thumbnails and detail crops, and `image_tokens` counts their visual tokens. Follow-up
+requests reusing cached embeddings do not increment these counters.
+
+## Single-image benchmark
+
+See [the performance and accuracy runbook](VISION_BENCHMARK.md) for dataset
+preparation, cache parity, and stdio testing.
+
+Build the optional C++ benchmark and pass a JSON manifest of labeled P6 images.
+It runs thumbnail, slices, and any annotated crop with greedy decoding.
+
+```sh
+cmake --build build --config Release --target minlm-vision-bench
+./build/bin/minlm-vision-bench /path/to/MiniCPM-V-4.7-1B cases.json 8 2048 32 9 compare
+```
+
+The optional positional settings are threads, context, maximum output tokens
+per turn, maximum detail slices, and session cache mode. Use `on` (default)
+for the stdio cache behavior, `off` for full prefill, or `compare` for both.
+In compare mode, both sessions consume the same encoded image and the
+measured vision time is added to both first-turn timings. The benchmark
+checks each answer and finish reason against the cache-off run and exits
+with status 2 on a mismatch. A manifest contains an array of cases.
+Image paths are relative to the manifest. Crop bounds are zero-based pixels
+in the order left, top, width, height. Supply a crop that contains the answers
+to all turns in the case.
+
+```json
+[
+  {
+    "id": "invoice-number",
+    "image": "invoice.ppm",
+    "crop": [560, 64, 320, 96],
+    "turns": [
+      {"prompt": "Return only the invoice number.", "expected": "INV-1048"},
+      {"prompt": "Read the complete number again.", "expected": "INV-1048"}
+    ]
+  }
+]
+```
+
+The output is JSONL. Each turn reports the answer, exact match after trimming
+outer ASCII whitespace, time to first streamed text, and separate vision,
+decoder prefill, and decoder decode times. Timing excludes model startup
+and image file loading. Decoder times measure model forwards; the first
+output token comes from prefill. Each row includes the number of session
+prefix tokens reused. The final records summarize exact matches and P50/P95
+first-text latency by image mode, cache setting, and turn. Follow-ups reuse
+the encoded image within that mode. Annotated crops measure recognition with a known
+region, so their results do not include locating the region on a full page.
+
+## INT8 weights
+
+Convert a local BF16 or F32 model directory once, then point the usual inference
+command at the new directory. The output directory must not already exist.
+
+```sh
+./build/bin/minlm quantize /path/to/OLMoE-BF16 /path/to/OLMoE-INT8 --dtype int8
+./build/bin/minlm /path/to/OLMoE-INT8 --context 128 --threads 6
+```
+
+The converter writes SafeTensors with symmetric, per-row INT8 matrix weights
+and separate F32 scale tensors. It preserves the original precision of
+one-dimensional tensors. The loader recognizes the minlm layout automatically.
+Conversion reads one tensor at a time. Inference loads the converted weights
+directly into memory.
+
+## Batch generation
+
+Pass a UTF-8 file with one independent prompt per line. Use `--batch -` to read
+prompts from stdin. Answers are numbered in input order.
+
+```sh
+./build/bin/minlm /path/to/Qwen3-0.6B --batch prompts.txt --batch-size 4 \
+  --batch-tokens 32 --context 512 --kv-mib 224 --stats
+```
+
+- `--batch-size` limits active requests. `--batch-tokens` limits token evaluations
+  per scheduling step and must be at least the batch size.
+- `--kv-mib` limits the KV tensor storage. By default, the pool has enough pages
+  for one sequence at the configured context limit. Pages are allocated as
+  needed. Set a larger budget to keep more requests resident.
+- `--stats` prints evaluated tokens, reused prefix tokens, preemptions, and peak
+  active requests to stderr.
+
+## Implementation
+
+The engine reads BF16 or F32 SafeTensors weights and implements byte-level BPE,
+Unicode normalization, CPU transformer forward passes, and sampling.
+Qwen3 uses a dense SwiGLU feed-forward block. OLMoE uses top-k routing,
+dispatches the selected experts' gate and up projections together, then
+dispatches their down projections together. It combines the expert outputs
+using their router weights. Chat and
+batch generation use the same engine and share complete 16-token prefix pages
+across requests.
+Inactive pages can be reused until evicted. When the pool fills, the
+engine can suspend a newer request, release its pages, and resume it
+from its token history after capacity frees up.
+
+Batch generation starts at `LLMEngine::generate`. Streaming chat uses
+`LLMEngine::add_request` and `LLMEngine::step` to emit tokens as they arrive.
+`LLMEngine` connects the `Scheduler` to the `ModelRunner`. The scheduler
+admits, batches and preempts requests. The runner executes the model and
+samples tokens. Each `Sequence` holds a `KvBlockTable` backed by the shared
+`BlockManager`. The engine interleaves prefill and decode across
+active requests. Prefill can reserve multiple KV pages within its scheduling
+allowance, up to 64 tokens per forward pass, and falls back to a smaller chunk when fewer pages are available.
+Consecutive decode-ready requests with reserved KV space share one projection
+and feed-forward batch while attending to their own token histories. The CPU
+backend reuses prefill and expert buffers across layers and scheduler steps.
+Stats include multi-token prefill chunks, maximum chunk size, and the number
+of multi-request decode batches.
+
+## CPU benchmark
+
+```sh
+c++ -std=c++20 -O3 -pthread tests/bench.cpp -o minlm-bench
+./minlm-bench /path/to/Qwen3-0.6B 4
+```
+
+Measures 32- and 256-token prompts with one and four independent requests.
+Model loading and tokenization are outside the timer. Prefill includes the
+first sampled token per request. Decode throughput counts the next eight
+tokens per request. Run repeatedly with the same weights and thread count.
+
+
+## Verification
+
+```sh
+cmake --build build --config Release --target minlm-verify --parallel
+./build/bin/minlm-verify /path/to/Qwen3-0.6B tests/qwen3-0.6b-reference.json
+./build/bin/minlm-verify /path/to/MiniCPM5-1B tests/minicpm5-1b-reference.json
+```
+
+The verifier compares tokenizer IDs, decoded text, chat template tokens and
+first-step logits against a fixed Transformers reference. The fixture records
+the model and tokenizer SHA-256 hashes and reference package versions. The
+logits were computed with CPU float32 and eager attention. The verifier uses
+only the C++ standard library and local model files.
+
+It also exercises prefix-page reuse and compares batch output against serial
+output under a KV budget small enough to trigger preemption.
