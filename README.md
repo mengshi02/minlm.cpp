@@ -157,9 +157,6 @@ requests reusing cached embeddings do not increment these counters.
 
 ## Single-image benchmark
 
-See [the performance and accuracy runbook](VISION_BENCHMARK.md) for dataset
-preparation, cache parity, and stdio testing.
-
 Build the optional C++ benchmark and pass a JSON manifest of labeled P6 images.
 It runs thumbnail, slices, and any annotated crop with greedy decoding.
 
