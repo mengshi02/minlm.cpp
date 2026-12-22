@@ -21,6 +21,36 @@ void verify_tokenizer(const Tokenizer& tokenizer, const Config& config, const Js
         check(decoded == example.at("decoded").string(), "Tokenizer decode differs for " + name);
     }
     ChatTemplate chat_template(tokenizer, config);
+    if (chat_template.supports_thinking()) {
+        std::string prefix = "<|im_start|>assistant\n";
+        if (config.architecture != Architecture::qwen3) prefix += "<think>\n";
+        check(chat_template.assistant_start(true) == tokenizer.encode(prefix, true), "Thinking prefix differs");
+    }
+    if (const auto *parser = chat_template.tool_parser()) {
+        const auto tools = parser->describe(JsonParser(R"([{"type":"function","function":{"name":"lookup"}}])").parse());
+        bool found = false;
+        check(parser->visible_prefix("ok<fun", found) == 2 && !found, "Partial tool marker leaked");
+        check(parser->visible_prefix("ok<function name=", found) == 2 && found, "Missed tool marker");
+        check(parser->visible_prefix("1<2", found) == 3 && !found, "Ordinary text suppressed");
+        auto verify = [&](std::optional<std::string> instruction, std::string body) {
+            auto expected = tokenizer.encode("<|im_start|>system\n" + body + "<|im_end|>\n", true);
+            check(chat_template.tool_system(instruction, tools.description) == expected,
+                  "MiniCPM5 tools must share one system message with the instruction");
+        };
+        BlockManager pool(1, 1, 1);
+        Sequence reply(pool, {1}, 1, std::mt19937(42), FinishReason::max_tokens);
+        reply.answer = "<think>\n<function name=\"lookup\"></function>";
+        check(reply.final_answer().empty(), "Truncated thinking leaked into history");
+        reply.answer += "</think>\n\nDone";
+        check(reply.final_answer() == "Done" && parser->parse(reply.final_answer(), tools).empty(),
+              "Thinking leaked into tool calls");
+        auto spec = parser->describe(JsonParser(R"([{"type":"function","function":{"name":"lookup","parameters":{"properties":{"id":{}}}}}])").parse());
+        auto calls = parser->parse(R"(<function name="lookup"><param name="id">001</param></function>)", spec);
+        check(calls.size() == 1 && calls[0].arguments.at("id").string() == "001", "Tool argument type changed");
+        verify(std::nullopt, tools.description);
+        verify("Answer briefly.", "Answer briefly.\n\n" + tools.description);
+        verify("Before<tool_def_sep>After", "Before" + tools.description + "After");
+    }
     const auto& example = fixture.at("forward");
     check(chat_template.prompt(example.at("user").string()) == ids(example.at("prompt_ids")),
           "Chat template differs from the reference");
@@ -136,7 +166,7 @@ int main(int argc, char** argv) {
         auto model_dir = utf8_path(argv[1]);
         auto fixture = read_json(utf8_path(argv[2]));
         Config config(read_json(model_dir / "config.json"));
-        Tokenizer tokenizer(model_dir / "tokenizer.json", config.vocab);
+        Tokenizer tokenizer(model_dir / "tokenizer.json", config);
         verify_tokenizer(tokenizer, config, fixture);
         Transformer model(config, model_dir, 4, 64);
         verify_logits(model, config, fixture, false);

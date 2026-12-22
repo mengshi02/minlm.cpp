@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
         check(argc == 3, "Usage: minlm-bench MODEL_DIR THREADS");
         auto dir = utf8_path(argv[1]);
         Config config(read_json(dir / "config.json"));
-        Tokenizer tokenizer(dir / "tokenizer.json", config.vocab);
+        Tokenizer tokenizer(dir / "tokenizer.json", config);
         Transformer model(config, dir, parse_count(argv[2], 1, 256, "threads"), 265);
         for (size_t length : {32, 256}) {
             bench(model, config, tokenizer, length, 1);

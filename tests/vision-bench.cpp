@@ -93,16 +93,15 @@ int main(int argc, char **argv) {
         std::string_view cache_mode = argc > 7 ? argv[7] : "on";
         check(cache_mode == "on" || cache_mode == "off" || cache_mode == "compare", "Invalid cache mode");
         bool compare = cache_mode == "compare";
-        auto root = read_json(directory / "config.json");
-        Config config(root);
+        Config config(read_json(directory / "config.json"));
         check(config.architecture == Architecture::minicpmv && context <= config.context,
               "Benchmark requires MiniCPM-V and a valid context size");
         auto data = read_json(manifest);
         check(!data.array().empty(), "Expected at least one benchmark case");
-        HybridTextModel model(config, directory, threads, context);
-        model.load_vision_encoder(directory, root);
+        HybridText model(config, directory, threads, context);
+        model.load_vision_encoder();
         ProfiledDecoder decoder(model);
-        Tokenizer tokenizer(directory / "tokenizer.json", config.vocab);
+        Tokenizer tokenizer(directory / "tokenizer.json", config);
         ChatTemplate chat_template(tokenizer, config);
         Sampler sampler(Sampling{0}, tokenizer.known());
         BlockManager pool(config.kv_layers, config.kv_heads * config.head_dim,
@@ -121,7 +120,7 @@ int main(int argc, char **argv) {
                 if (mode == 2 && !crop) continue;
                 auto input = mode == 2 ? crop_image(image, *crop) : image;
                 auto vision_start = Clock::now();
-                auto features = model.encode_image(directory, root, std::move(input), mode == 1 ? max_slices : 0);
+                auto features = model.encode_image(std::move(input), mode == 1 ? max_slices : 0);
                 double image_ms = milliseconds(Clock::now() - vision_start);
                 size_t visual_tokens = 0;
                 for (const auto &feature : features->crops) visual_tokens += feature.height * feature.width;
@@ -144,7 +143,7 @@ int main(int argc, char **argv) {
                         decoder.reset();
                         size_t reused_before = engine.stats().session_reused;
                         auto request = turn == 0 ?
-                            chat.submit_image(prompt, max_tokens, stream, root, features) :
+                            chat.submit_image(prompt, max_tokens, stream, features) :
                             chat.submit_reply(prompt, max_tokens, stream);
                         check(static_cast<bool>(request), "Prompt exceeds benchmark context: " + id);
                         while (!request->done) check(engine.step(), "Generation cannot make progress");

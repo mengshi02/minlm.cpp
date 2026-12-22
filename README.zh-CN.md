@@ -1,10 +1,10 @@
 # minlm.cpp
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [v1.0](CHANGELOG.md)
 
 **M**icro **I**nference **N**ode for **L**anguage **M**odels（语言模型微型推理节点）—— 一个面向现代 Agent 与多模态场景的、单文件零依赖系统级推理节点。
 
-仅用 **~3,000 行纯 C++**（只依赖标准库），`minlm.cpp` 便将现代大模型服务引擎的核心架构浓缩进了一个自包含的代码库中：
+使用 **C++20**，无需第三方运行库，`minlm.cpp` 便将现代大模型服务引擎的核心架构浓缩进了一个自包含的代码库中：
 
 - **分页 KV 缓存与连续批处理。** 基于块的 KV 内存管理，支持前缀缓存复用（Prefix Caching）、请求抢占（Preemption）以及分块预填充（Chunked Prefill）。
 - **原生零转换权重加载。** 直接解析 Hugging Face 原始权重（支持分片文件与内置 INT8 量化）及 `tokenizer.json`。
@@ -27,15 +27,22 @@ cmake --build build --config Release --parallel
 
 ## 对话
 
-将可执行文件指向本地的 Qwen3-0.6B、OLMoE-1B-7B-0125-Instruct、MiniCPM-V-4.7-1B 或 MiniCPM5-1B 目录。目录中需包含 `config.json`、`tokenizer.json`，以及 `model.safetensors` 或 SafeTensors 索引文件及其全部分片。程序会根据配置自动选择模型和对话模板。
+将可执行文件指向本地的 Qwen3-0.6B、OLMoE-1B-7B-0125-Instruct、MiniCPM-V-4.7-1B 或 MiniCPM5 目录。目录中需包含 `config.json`、`tokenizer.json`，以及 `model.safetensors` 或 SafeTensors 索引文件及其全部分片。程序会根据配置自动选择模型和对话模板。
 
 ```sh
 ./build/bin/minlm /path/to/Qwen3-0.6B --temperature 0 --max-tokens 128
 ./build/bin/minlm /path/to/OLMoE-1B-7B-0125-Instruct --context 256 --temperature 0 --max-tokens 64
-./build/bin/minlm /path/to/MiniCPM5-1B --context 512 --temperature 0 --max-tokens 128
+./build/bin/minlm /path/to/MiniCPM5 --context 512 --temperature 0 --max-tokens 128
+./build/bin/minlm /path/to/MiniCPM5 --temperature 0.7 --top-p 0.9 --top-k 40
 ```
 
-每行输入一条消息。使用 `/reset` 清空会话，使用 `/quit` 退出。默认上下文为 2,048 token，可用 `--context` 修改，`--threads` 设置 CPU 线程数。需要为回复腾出空间时，会丢弃较早的完整轮次。Qwen3 对话使用非思考（non-thinking）模板；MiniCPM5-1B 在终端和 JSONL 对话中使用非思考文本模板。`temperature` 为 0 表示贪心解码。所有模型权重都会加载到内存中，官方 OLMoE 权重本身约占 13.8 GB。
+每行输入一条消息。使用 `/reset` 清空会话，使用 `/quit` 退出。默认上下文为 2,048 token，可用 `--context` 修改，`--threads` 设置 CPU 线程数。需要为回复腾出空间时，会丢弃较早的完整轮次。`temperature` 为 0 表示贪心解码。所有模型权重都会加载到内存中，官方 OLMoE 权重本身约占 13.8 GB。
+
+采样默认值为 `--temperature 0.6 --top-p 0.95 --top-k 20`。Top-K 接受正整数，Top-P 取值范围为 (0, 1]，在前 K 个候选中按累计概率筛选。`--temperature 0` 使用贪心解码，跳过这两项筛选。
+
+用 `--thinking` 开启思考，`--no-thinking` 关闭（默认）。支持 Qwen3、MiniCPM5 和 MiniCPM-V，OLMoE 开启时会报错。stdio 的 `generate` 和 `tool_result` 可用布尔字段 `enable_thinking` 仅覆盖本次请求，省略时使用启动参数。思考内容通过原有 `delta` 事件输出，带有 `<think>` 标记。生成的思考 Token 也占用 `max_tokens`，请为最终答案留出空间。
+
+交互模式和 `--stdio` 默认在首次提示或发送 `ready` 前做一次文本预热。可用 `--no-warmup` 关闭。批处理和单次图片推理默认跳过预热，启用自动内存估算时除外。运行 `python3 tests/warmup.py MODEL_DIR` 可对比启动、请求到首个 `delta` 和总耗时。
 
 ## 图像输入
 
@@ -57,21 +64,31 @@ CPU 编码器使用双三次（bicubic）缩放和 16 倍视觉下采样。面�
 ```
 
 ```jsonl
-{"id":"1","method":"generate","session_id":"chat","prompt":"My cat is called Luna.","max_tokens":32}
+{"id":"1","method":"generate","session_id":"chat","system_prompt":"Answer briefly.","prompt":"My cat is called Luna.","max_tokens":32}
 {"id":"2","method":"generate","session_id":"chat","prompt":"What is my cat called?"}
 {"id":"3","method":"reset","session_id":"chat"}
 ```
 
-生成时会先输出零个或多个带 `text` 字段的 `delta` 事件，然后输出 `done`，其中 `finish_reason` 为 `eos`、`max_tokens` 或 `context_limit`。非法请求会返回带 `message` 的 `error` 事件；无法恢复 ID 的请求返回 `"id":null`。响应会回显请求中的字符串或数字 `id`。单轮请求可省略 `session_id`。`reset` 会释放会话历史并返回 `reset` 事件。
+生成时会先输出零个或多个带 `text` 字段的 `delta` 事件，然后输出 `done`，其中 `finish_reason` 为 `eos`、`max_tokens`、`context_limit` 或 `cancelled`。非法请求会返回带 `message` 的 `error` 事件；无法恢复 ID 的请求返回 `"id":null`。响应会回显请求中的字符串或数字 `id`。单轮请求可省略 `session_id`。`reset` 会释放会话历史并返回 `reset` 事件。
+
+首轮 `generate` 可传入字符串 `system_prompt`。后续轮次自动复用已编码的系统指令，裁剪历史时仍保留。需要更换时先发送 `reset`。取消首轮不会保存系统指令。
+
+每次生成的 `done` 事件都包含两个顶层字段。`prompt_tokens` 统计裁剪后拼装的完整输入，包含模板、系统指令、工具、图片和缓存复用的 Token。`completion_tokens` 统计生成的 Token，不含停止符。排队时取消两项均为零，预填充期间取消仍按已拼装的完整输入计数。
 
 在 stdio 模式下，`--batch-size` 默认为 1。调高后可让相互独立的请求共享一个调度器并交错输出事件，请使用不同的请求 ID 在 stdout 上区分响应。同一 `session_id` 的请求和 `reset` 按输入顺序执行。stdin EOF 会先处理完队列中的工作再退出。推理过程中的致命错误会终止进程。`--stdio` 与 `--batch` 是两种独立的模式。
 
+发送 `{"id":"stop","method":"cancel","target_id":1}` 可取消排队中或运行中的 `generate` 和 `tool_result`。即使批次已满，取消也会在下一次调度间隙处理。未结束的请求 ID 必须唯一，`target_id` 的类型和写法须与原 ID 一致。
+
+取消成功时先返回 `{"id":1,"event":"done","finish_reason":"cancelled","prompt_tokens":28,"completion_tokens":3}`，再返回 `{"id":"stop","event":"done","cancelled":true}`。目标不存在、已结束或为 `reset` 时返回 `"cancelled":false`。已输出的文本仍然可见，本轮不写入历史，之前的对话和其他请求保持不变。
+
 ### stdio 上的工具调用
 
-以文本模式启动 MiniCPM5-1B，并给工具定义和结果留足上下文。
+MiniCPM5 将系统指令和工具定义放在同一条 system 消息中。默认在指令后加两个换行再附上工具定义。若 `system_prompt` 包含 `<tool_def_sep>`，则用工具定义替换该标记。
+
+以文本模式启动 MiniCPM5，并给工具定义和结果留足上下文。
 
 ```sh
-./build/bin/minlm /path/to/MiniCPM5-1B --stdio --context 2048 --temperature 0
+./build/bin/minlm /path/to/MiniCPM5 --stdio --context 2048 --temperature 0
 ```
 
 在带 session ID 的 `generate` 请求上声明函数。定义使用下面展示的 `type: "function"` 与 `function` 结构。定义在当前会话内持续有效；在没有待处理结果时，可通过后续的 `generate` 请求替换。
@@ -84,7 +101,7 @@ CPU 编码器使用双三次（bicubic）缩放和 16 倍视觉下采样。面�
 
 ```jsonl
 {"id":1,"event":"tool_call","call_id":"call-1","name":"get_weather","arguments":{"city":"Paris"}}
-{"id":1,"event":"done","finish_reason":"tool_calls"}
+{"id":1,"event":"done","finish_reason":"tool_calls","prompt_tokens":240,"completion_tokens":20}
 ```
 
 等待 `done` 事件。调用方按 schema 校验并转换参数字符串、执行函数，并在单个请求中为每个待处理调用各发送一个结果。请使用服务端返回的 ID。结果内容可以是字符串或 JSON 值。服务端按 ID 匹配，并按调用顺序渲染结果。
@@ -157,6 +174,7 @@ cmake --build build --config Release --target minlm-vision-bench
 ```
 
 - `--batch-size` 限制同时活跃的请求数。`--batch-tokens` 限制每个调度步计算的 token 数，且不得小于 batch size。
+- `--memory-utilization 0.8` 将物理内存的 80% 作为进程预算。取值范围为 (0, 1]，与 `--kv-mib`、`--no-warmup` 互斥。启用后所有模式都会在创建正式页池前预热预填充和解码。进程预算扣除峰值驻留内存后，留出 5% 余量，其余按整页计算容量。Linux 下若检测到 cgroup 内存上限，则按该上限与物理内存的较小值计算预算。实际用量过高可能触发交换或内存不足。若不足一个完整上下文则启动失败。加 `--stats` 可查看内存和单页大小（字节）及 `kv_pages`。页数据仍按需分配。启动估算无法强制限制进程内存。MiniCPM-V 会加载视觉权重，但不会模拟图片编码，处理图片或高并发时请多留余量。
 - `--kv-mib` 限制 KV 张量的存储。默认情况下，页池能为配置上下文上限下的单条序列提供足够的页，页按需分配。设置更大的预算可以让更多请求常驻内存。
 - `--stats` 将已计算 token 数、复用的前缀 token 数、抢占次数与峰值活跃请求数打印到 stderr。
 

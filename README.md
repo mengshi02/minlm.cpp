@@ -1,10 +1,10 @@
 # minlm.cpp
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [v1.0](CHANGELOG.md)
 
 **M**icro **I**nference **N**ode for **L**anguage **M**odels — A single-file, zero-dependency, system-level inference node built for modern agentic and multimodal workflows.
 
-In just **~3,000 lines of pure C++** (standard library only), `minlm.cpp` packs the core architecture of a modern LLM serving engine into one self-contained codebase:
+In one **C++20 source file** with no third-party runtime dependencies, `minlm.cpp` packs the core architecture of a modern LLM serving engine into one self-contained codebase:
 
 - **Paged KV Cache & Continuous Batching.** Block-based KV memory management with prefix caching, preemption, and chunked prefill.
 - **Native Zero-Conversion Loading.** Direct parsing of Hugging Face weights (including sharded files and built-in INT8 quantization) and `tokenizer.json`.
@@ -30,23 +30,35 @@ and output. On Windows Command Prompt, run `chcp 65001` before chatting.
 ## Chat
 
 Point the executable at a local Qwen3-0.6B, OLMoE-1B-7B-0125-Instruct,
-MiniCPM-V-4.7-1B, or MiniCPM5-1B directory. Include `config.json`, `tokenizer.json`, and either
+MiniCPM-V-4.7-1B, or MiniCPM5 directory. Include `config.json`, `tokenizer.json`, and either
 `model.safetensors` or the SafeTensors index and all its shards. The executable
 selects the model and chat template from the configuration.
 
 ```sh
 ./build/bin/minlm /path/to/Qwen3-0.6B --temperature 0 --max-tokens 128
 ./build/bin/minlm /path/to/OLMoE-1B-7B-0125-Instruct --context 256 --temperature 0 --max-tokens 64
-./build/bin/minlm /path/to/MiniCPM5-1B --context 512 --temperature 0 --max-tokens 128
+./build/bin/minlm /path/to/MiniCPM5 --context 512 --temperature 0 --max-tokens 128
+./build/bin/minlm /path/to/MiniCPM5 --temperature 0.7 --top-p 0.9 --top-k 40
 ```
 
 Enter one message per line. Use `/reset` to clear the conversation and `/quit` to
 exit. The default context is 2,048 tokens. Use `--context` to change it and
 `--threads` to set the number of CPU threads. Prior complete turns are dropped
-when needed to leave room for the reply. Qwen3 chat uses its non-thinking
-template. MiniCPM5-1B uses its non-thinking text template for terminal and
+when needed to leave room for the reply. By default, Qwen3 chat uses its non-thinking
+template. MiniCPM5 defaults to its non-thinking text template for terminal and
 JSONL chat. A temperature of zero selects greedy decoding. All model weights
 are loaded into RAM. The official OLMoE weights alone take about 13.8 GB.
+
+Sampling defaults to `--temperature 0.6 --top-p 0.95 --top-k 20`. Top-K accepts positive integers. Top-P accepts values in (0, 1] and applies within the top K candidates. Greedy decoding (`--temperature 0`) bypasses both filters.
+
+Use `--thinking` to enable thinking or `--no-thinking` to disable it (default).
+Qwen3, MiniCPM5 and MiniCPM-V support this option. OLMoE rejects it when enabled.
+In stdio, a boolean `enable_thinking` on `generate` or `tool_result` overrides the
+process default for one request only. Thinking text streams in the same `delta`
+events with `<think>` tags. Generated thinking tokens count toward `max_tokens`,
+so allow room for the final answer.
+
+Interactive and `--stdio` modes run a short text warmup before the first prompt or `ready`. Use `--no-warmup` to skip it. Batch and one-shot image commands skip warmup unless automatic memory sizing is enabled. Run `python3 tests/warmup.py MODEL_DIR` to compare startup, request-to-first-delta and total latency.
 
 ## Image input
 
@@ -76,17 +88,27 @@ stderr for diagnostics.
 ```
 
 ```jsonl
-{"id":"1","method":"generate","session_id":"chat","prompt":"My cat is called Luna.","max_tokens":32}
+{"id":"1","method":"generate","session_id":"chat","system_prompt":"Answer briefly.","prompt":"My cat is called Luna.","max_tokens":32}
 {"id":"2","method":"generate","session_id":"chat","prompt":"What is my cat called?"}
 {"id":"3","method":"reset","session_id":"chat"}
 ```
 
 Generation emits zero or more `delta` events with a `text` field, followed by
-`done` with `finish_reason` (`eos`, `max_tokens`, or `context_limit`).
+`done` with `finish_reason` (`eos`, `max_tokens`, `context_limit`, or `cancelled`).
 Invalid requests return an `error` event with a `message`; requests whose IDs
 cannot be recovered return `"id":null`. Responses echo the string or numeric
 request `id`. Omit `session_id` for a one-turn request. Reset releases the
 session history and returns a `reset` event.
+
+The first `generate` may include a string `system_prompt`. The session reuses its
+encoded tokens across turns, including after history trimming. To change it,
+send `reset` first. A cancelled first turn does not save the instruction.
+
+Each generation's `done` event includes two top-level counts. `prompt_tokens`
+counts the assembled input after trimming, including template, system, tools,
+image and cached tokens. `completion_tokens` counts generated tokens excluding
+the stop token. A queued cancellation reports two zeros. During prefill,
+cancellation reports the full assembled input even if only partly evaluated.
 
 In stdio mode, `--batch-size` defaults to 1. Set it higher to let independent
 requests share one scheduler and interleave their events. Use distinct request
@@ -94,12 +116,22 @@ IDs to demultiplex stdout. Requests and resets for the same `session_id`
 execute in input order. Stdin EOF drains queued work before exit. Fatal
 inference errors exit the process. `--stdio` and `--batch` are separate modes.
 
+Send `{"id":"stop","method":"cancel","target_id":1}` to stop a queued or running
+`generate` or `tool_result` at the next scheduler boundary, even with a full batch.
+Use unique outstanding IDs and match the target ID's type and spelling.
+The target emits `{"id":1,"event":"done","finish_reason":"cancelled","prompt_tokens":28,"completion_tokens":3}` before
+`{"id":"stop","event":"done","cancelled":true}`. Missing, finished and reset
+targets return `cancelled:false`. Already streamed text stays visible but the
+cancelled turn is discarded. Prior history and other requests are preserved.
+
 ### Tool calls over stdio
 
-Start MiniCPM5-1B in text mode with enough context for tool definitions and results.
+MiniCPM5 places the instruction and tool definitions in one system message. Tool definitions replace `<tool_def_sep>` in `system_prompt` when present. Otherwise they follow the instruction after two newlines.
+
+Start MiniCPM5 in text mode with enough context for tool definitions and results.
 
 ```sh
-./build/bin/minlm /path/to/MiniCPM5-1B --stdio --context 2048 --temperature 0
+./build/bin/minlm /path/to/MiniCPM5 --stdio --context 2048 --temperature 0
 ```
 
 Declare functions on a `generate` request with a session ID. Definitions use
@@ -116,7 +148,7 @@ server-assigned IDs. Surrounding answer text still streams as `delta`.
 
 ```jsonl
 {"id":1,"event":"tool_call","call_id":"call-1","name":"get_weather","arguments":{"city":"Paris"}}
-{"id":1,"event":"done","finish_reason":"tool_calls"}
+{"id":1,"event":"done","finish_reason":"tool_calls","prompt_tokens":240,"completion_tokens":20}
 ```
 
 Wait for `done`. The caller validates and converts argument strings according
@@ -236,6 +268,17 @@ prompts from stdin. Answers are numbered in input order.
 
 - `--batch-size` limits active requests. `--batch-tokens` limits token evaluations
   per scheduling step and must be at least the batch size.
+- `--memory-utilization 0.8` sets a process budget of 80% of physical RAM.
+  The fraction must be in (0, 1]. It conflicts with `--kv-mib` and `--no-warmup`.
+  All modes run a private prefill and decode warmup before sizing the pool.
+  The KV budget is 95% of the process budget remaining after subtracting peak
+  resident memory. Linux respects a detected cgroup memory limit when sizing
+  the process budget. Heavy use can
+  cause swapping or exhaust memory. It must fit one full context.
+  With `--stats`, stderr shows memory estimates and page size in bytes, plus
+  `kv_pages`. Pages remain lazily allocated. This startup estimate cannot
+  enforce a hard limit. MiniCPM-V loads vision weights but does not simulate
+  image processing. Leave extra headroom for images and concurrent workloads.
 - `--kv-mib` limits the KV tensor storage. By default, the pool has enough pages
   for one sequence at the configured context limit. Pages are allocated as
   needed. Set a larger budget to keep more requests resident.
