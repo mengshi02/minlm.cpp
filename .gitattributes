@@ -1,0 +1,3 @@
+# Exclude build configuration and test scripts from GitHub language statistics.
+CMakeLists.txt linguist-detectable=false
+tests/*.py linguist-detectable=false
