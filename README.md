@@ -1,6 +1,8 @@
 # minlm.cpp
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [v1.0](CHANGELOG.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [v1.1.0](CHANGELOG.md)
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE)
 
 **M**icro **I**nference **N**ode for **L**anguage **M**odels — A single-file, zero-dependency, system-level inference node built for modern agentic and multimodal workflows.
 
@@ -8,7 +10,7 @@ In one **C++20 source file** with no third-party runtime dependencies, `minlm.cp
 
 - **Paged KV Cache & Continuous Batching.** Block-based KV memory management with prefix caching, preemption, and chunked prefill.
 - **Native Zero-Conversion Loading.** Direct parsing of Hugging Face weights (including sharded files and built-in INT8 quantization) and `tokenizer.json`.
-- **Multimodal & MoE Support.** Pure-CPU visual crop encoding (`MiniCPM-V`) and Top-K expert routing (`OLMoE`).
+- **Multimodal & MoE Support.** Pure-CPU vision encoding (Qwen3.5) and Top-K expert routing (`OLMoE`).
 - **Agent-Native JSONL Protocol.** Stateful, multiplexed `stdio` IPC supporting multi-turn session caching and native `tool_call` / `tool_result` loops.
 
 ## Build
@@ -30,7 +32,7 @@ and output. On Windows Command Prompt, run `chcp 65001` before chatting.
 ## Chat
 
 Point the executable at a local Qwen3-0.6B, OLMoE-1B-7B-0125-Instruct,
-MiniCPM-V-4.7-1B, or MiniCPM5 directory. Include `config.json`, `tokenizer.json`, and either
+Qwen3.5-4B, Qwen3.5-9B, or MiniCPM5 directory. Include `config.json`, `tokenizer.json`, and either
 `model.safetensors` or the SafeTensors index and all its shards. The executable
 selects the model and chat template from the configuration.
 
@@ -52,7 +54,7 @@ are loaded into RAM. The official OLMoE weights alone take about 13.8 GB.
 Sampling defaults to `--temperature 0.6 --top-p 0.95 --top-k 20`. Top-K accepts positive integers. Top-P accepts values in (0, 1] and applies within the top K candidates. Greedy decoding (`--temperature 0`) bypasses both filters.
 
 Use `--thinking` to enable thinking or `--no-thinking` to disable it (default).
-Qwen3, MiniCPM5 and MiniCPM-V support this option. OLMoE rejects it when enabled.
+Qwen3, Qwen3.5, and MiniCPM5 support this option. OLMoE rejects it when enabled.
 In stdio, a boolean `enable_thinking` on `generate` or `tool_result` overrides the
 process default for one request only. Thinking text streams in the same `delta`
 events with `<think>` tags. Generated thinking tokens count toward `max_tokens`,
@@ -65,15 +67,17 @@ Interactive and `--stdio` modes run a short text warmup before the first prompt 
 Pass an 8-bit binary RGB PPM (P6) file and a question for single-image generation.
 
 ```sh
-./build/bin/minlm /path/to/MiniCPM-V-4.7-1B \
+./build/bin/minlm /path/to/Qwen3.5-4B-INT8-Vision \
   --image photo.ppm --prompt "Describe this image." --threads 8 --temperature 0
 ```
 
-The CPU encoder uses bicubic resizing and 16x visual downsampling. Images
-larger than 448 × 448 pixels by area can use a thumbnail plus a grid of detail
-crops. `--max-slices` caps the detail crops at 9 by default. Use
-`--max-slices 0` for thumbnail-only inference, or lower the cap if the
-visual tokens and text do not fit the configured context.
+Qwen3.5-4B and 9B use the same image interface. The encoder aligns dimensions to 32 pixels and downsizes large images to at most 512 visual tokens. Leave room in the context for the image, question and answer.
+
+```sh
+./build/bin/minlm quantize /path/to/Qwen3.5-4B /path/to/Qwen3.5-4B-INT8-Vision --dtype int8
+./build/bin/minlm /path/to/Qwen3.5-4B-INT8-Vision --image photo.ppm --prompt "Describe this image." --context 2048
+```
+
 Use JSONL for image follow-up questions.
 
 ## JSONL over stdio
@@ -126,6 +130,8 @@ cancelled turn is discarded. Prior history and other requests are preserved.
 
 ### Tool calls over stdio
 
+On Qwen3.5-4B and 9B, tool definitions precede the system instruction by default.
+
 MiniCPM5 places the instruction and tool definitions in one system message. Tool definitions replace `<tool_def_sep>` in `system_prompt` when present. Otherwise they follow the instruction after two newlines.
 
 Start MiniCPM5 in text mode with enough context for tool definitions and results.
@@ -143,7 +149,7 @@ request when no results are pending.
 {"id":1,"method":"generate","session_id":"weather","prompt":"Call get_weather for Paris, then report the result.","tools":[{"type":"function","function":{"name":"get_weather","description":"Look up weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
 ```
 
-The server parses completed MiniCPM5 XML calls and reports them with
+The server parses completed Qwen3.5 or MiniCPM5 XML calls and reports them with
 server-assigned IDs. Surrounding answer text still streams as `delta`.
 
 ```jsonl
@@ -169,7 +175,7 @@ The caller owns tool execution and full schema validation.
 
 ### Image conversations over stdio
 
-Start MiniCPM-V with `--stdio` and pass the local P6 image path in `image_path`
+Start Qwen3.5 with `--stdio` and pass the local P6 image path in `image_path`
 on the first request of a new session. Relative paths resolve from the
 minlm process's working directory.
 
@@ -179,11 +185,13 @@ minlm process's working directory.
 {"id":3,"method":"reset","session_id":"photo"}
 ```
 
-Follow-up requests reuse the thumbnail and crop embeddings kept in that
+Follow-up requests reuse the image embeddings kept in that
 session. The initial image message stays in context as older replies are
 trimmed. Reset releases the session's image and history and allows a different image.
 
-MiniCPM-V stdio also saves each session's evaluated prompt prefix with its
+With `--stdio --stats`, generation `done` events include `cached_tokens`, `prefill_tokens` (actual work), `ttft_ms` (request parsing through first generated token, including queuing), `prefill_tokens_per_second` (first forward pass through first token), and `decode_tokens_per_second` (first to last token, excluding the first). Unavailable rates are `null`. Measure tool execution in the caller.
+
+Qwen3.5 stdio also saves each session's evaluated prompt prefix with its
 paged KV and recurrent state. On the next turn it reuses that state if the
 new tokenized prompt starts with the saved prefix. A mismatch after history
 trimming causes a fresh prefill. The cache keeps up to four idle sessions
@@ -191,37 +199,32 @@ and evicts the oldest entries under KV page pressure. Reset releases the
 saved prefix. Use `--no-session-cache` to measure a full-prefill baseline
 with the same image features. With `--stats`, `session_reused_tokens` and
 `session_cache_evictions` report decoder prefix reuse and eviction.
-`image_encodes` counts encoded images across requests. `image_crops` counts
-thumbnails and detail crops, and `image_tokens` counts their visual tokens. Follow-up
+`image_encodes` counts encoded images across requests. `image_tokens` counts their visual tokens. Follow-up
 requests reusing cached embeddings do not increment these counters.
 
 ## Single-image benchmark
 
-Build the optional C++ benchmark and pass a JSON manifest of labeled P6 images.
-It runs thumbnail, slices, and any annotated crop with greedy decoding.
+Benchmark Qwen3.5-4B or 9B with labeled P6 images. The benchmark uses greedy decoding and encodes each image once.
 
 ```sh
 cmake --build build --config Release --target minlm-vision-bench
-./build/bin/minlm-vision-bench /path/to/MiniCPM-V-4.7-1B cases.json 8 2048 32 9 compare
+./build/bin/minlm-vision-bench /path/to/Qwen3.5-4B-INT8-Vision cases.json 8 2048 32 compare
 ```
 
 The optional positional settings are threads, context, maximum output tokens
-per turn, maximum detail slices, and session cache mode. Use `on` (default)
+per turn, and session cache mode. Use `on` (default)
 for the stdio cache behavior, `off` for full prefill, or `compare` for both.
 In compare mode, both sessions consume the same encoded image and the
 measured vision time is added to both first-turn timings. The benchmark
 checks each answer and finish reason against the cache-off run and exits
 with status 2 on a mismatch. A manifest contains an array of cases.
-Image paths are relative to the manifest. Crop bounds are zero-based pixels
-in the order left, top, width, height. Supply a crop that contains the answers
-to all turns in the case.
+Image paths are relative to the manifest.
 
 ```json
 [
   {
     "id": "invoice-number",
     "image": "invoice.ppm",
-    "crop": [560, 64, 320, 96],
     "turns": [
       {"prompt": "Return only the invoice number.", "expected": "INV-1048"},
       {"prompt": "Read the complete number again.", "expected": "INV-1048"}
@@ -236,9 +239,7 @@ decoder prefill, and decoder decode times. Timing excludes model startup
 and image file loading. Decoder times measure model forwards; the first
 output token comes from prefill. Each row includes the number of session
 prefix tokens reused. The final records summarize exact matches and P50/P95
-first-text latency by image mode, cache setting, and turn. Follow-ups reuse
-the encoded image within that mode. Annotated crops measure recognition with a known
-region, so their results do not include locating the region on a full page.
+first-text latency by cache setting and turn.
 
 ## INT8 weights
 
@@ -249,6 +250,8 @@ command at the new directory. The output directory must not already exist.
 ./build/bin/minlm quantize /path/to/OLMoE-BF16 /path/to/OLMoE-INT8 --dtype int8
 ./build/bin/minlm /path/to/OLMoE-INT8 --context 128 --threads 6
 ```
+
+For Qwen3.5-4B and Qwen3.5-9B, conversion stores text matrices in INT8 and vision weights in BF16. Older text-only INT8 directories still work for text. For images, convert the original multimodal checkpoint into a new directory. Depthwise convolution weights retain their original precision.
 
 The converter writes SafeTensors with symmetric, per-row INT8 matrix weights
 and separate F32 scale tensors. It preserves the original precision of
@@ -277,7 +280,7 @@ prompts from stdin. Answers are numbered in input order.
   cause swapping or exhaust memory. It must fit one full context.
   With `--stats`, stderr shows memory estimates and page size in bytes, plus
   `kv_pages`. Pages remain lazily allocated. This startup estimate cannot
-  enforce a hard limit. MiniCPM-V loads vision weights but does not simulate
+  enforce a hard limit. Qwen3.5 loads available vision weights but does not simulate
   image processing. Leave extra headroom for images and concurrent workloads.
 - `--kv-mib` limits the KV tensor storage. By default, the pool has enough pages
   for one sequence at the configured context limit. Pages are allocated as

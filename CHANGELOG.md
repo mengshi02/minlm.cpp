@@ -1,3 +1,29 @@
+# minlm.cpp v1.1.0
+
+## Highlights
+
+- **Qwen3.5-4B and 9B** support text, single-image questions, follow-ups and native tool calls. Pass a P6 PPM file with `--image` or use `image_path` on the first turn of a stdio session.
+- **Mixed precision** keeps Qwen3.5 vision weights in BF16 and quantizes text matrices to INT8. Existing text-only conversions still work for text. For images, run `quantize` on the original multimodal checkpoint and choose a new output directory.
+- **CPU inference** now batches hybrid prefill, fuses Gate/Up/SwiGLU, reuses attention buffers and speeds up INT8 matrix-vector products with portable C++20.
+- **Diagnostics** add per-request time to first token, prefill and decode throughput, and cache reuse to `--stdio --stats`. The Qwen3.5 vision benchmark compares answers and timings with and without session caching.
+
+## Migration from v1.0
+
+MiniCPM-V support, `--max-slices` and the `image_crops` counter have been removed. The vision benchmark no longer takes a slice count. MiniCPM5 text and tool support remain available.
+
+## 中文摘要
+
+- **Qwen3.5-4B 和 9B** 支持文本推理、单图理解、多轮追问和原生工具调用。使用 `--image` 传入 P6 PPM 图片，或在 stdio 会话首轮使用 `image_path`。
+- **混合精度量化** 将文本矩阵转换为 INT8，视觉权重保留 BF16。已有纯文本量化目录仍可用于文本推理。使用图片时，请从原始多模态权重重新量化到新目录。
+- **CPU 优化** 包括混合注意力批量预填充、Gate/Up/SwiGLU 融合、注意力缓冲区复用以及跨平台 INT8 矩阵向量乘法优化。
+- **性能诊断** 支持通过 `--stdio --stats` 查看每次请求的首 Token 延迟、预填充和解码吞吐量及缓存复用量。Qwen3.5 视觉基准支持对比会话缓存开关下的答案和耗时。
+
+## 从 v1.0 升级
+
+移除 MiniCPM-V、`--max-slices` 和 `image_crops` 指标。视觉基准命令不再接收切片数量参数。MiniCPM5 的文本推理和工具调用保持可用。
+
+[Build and usage](https://github.com/mengshi02/minlm.cpp/blob/v1.1.0/README.md) · [中文使用说明](https://github.com/mengshi02/minlm.cpp/blob/v1.1.0/README.zh-CN.md) · [Full diff](https://github.com/mengshi02/minlm.cpp/compare/v1.0...v1.1.0)
+
 # minlm.cpp v1.0
 
 The first source release of minlm.cpp runs local language and vision models on CPU from a single C++20 source file. Build with CMake and supply your own model weights.

@@ -5,6 +5,51 @@ namespace {
 
 using namespace minlm;
 
+void verify_cpu_projections() {
+    CPU cpu(4);
+    for (size_t width : {32, 35, 128}) {
+        Weight w;
+        w.rows = 67;
+        w.columns = width;
+        Floats input(35 * width);
+        for (size_t i = 0; i < input.size(); ++i) input[i] = (int(i % 29) - 14) / 16.f;
+        for (int format = 0; format < 3; ++format) {
+            for (size_t i = 0; i < width * w.rows; ++i) {
+                int v = int(i % 61) - 30;
+                if (format == 0) w.fp32.push_back(v / 32.f);
+                if (format == 1) w.bf16.push_back(std::bit_cast<uint32_t>(v / 32.f) >> 16);
+                if (format == 2) w.int8.push_back(static_cast<int8_t>(v));
+            }
+            w.scales.assign(w.rows, 1.f / 32);
+            for (size_t count = 1; count <= 35; ++count) {
+                Floats output(count * w.rows);
+                auto batch = std::span(input).first(count * width);
+                cpu.linear_batch(w, batch, output);
+                if (count == 1) {
+                    Floats single(w.rows);
+                    cpu.linear(w, std::span(input).first(width), single);
+                    check(single == output, "GEMV differs from batch projection");
+                }
+                for (size_t i = 0; i < output.size(); ++i) {
+                    float expected = 0;
+                    for (size_t j = 0; j < width; ++j)
+                        expected += w.at(i % w.rows * width + j) * input[i / w.rows * width + j];
+                    check(output[i] == expected, "CPU projection differs from scalar reference");
+                }
+                Floats fused(output.size() + 1, -1.f);
+                cpu.gate_up_batch(w, w, batch, std::span(fused).first(output.size()));
+                check(fused.back() == -1.f, "Padded projection wrote past the batch");
+                for (size_t i = 0; i < output.size(); ++i) {
+                    float x = output[i], expected = x / (1 + std::exp(-x)) * x;
+                    check(std::abs(fused[i] - expected) < 1e-5f, "Fused projection differs from reference");
+                }
+            }
+            w.fp32.clear();
+            w.bf16.clear();
+        }
+    }
+}
+
 Tokens ids(const Json& json) {
     Tokens result;
     for (const auto& token : json.array()) result.push_back(static_cast<int>(token.integer()));
@@ -163,6 +208,7 @@ void verify_generation(Transformer& model, const Config& config, const Tokenizer
 int main(int argc, char** argv) {
     try {
         check(argc == 3, "Usage: minlm-verify MODEL_DIR REFERENCE_JSON");
+        verify_cpu_projections();
         auto model_dir = utf8_path(argv[1]);
         auto fixture = read_json(utf8_path(argv[2]));
         Config config(read_json(model_dir / "config.json"));

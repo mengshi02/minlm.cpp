@@ -1,10 +1,12 @@
 #include <tuple>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -49,6 +52,7 @@ namespace minlm {
     namespace fs = std::filesystem;
     using Floats = std::vector<float>;
     using Tokens = std::vector<int>;
+    enum class Architecture { qwen3, qwen35, olmoe, minicpm5 };
 
     [[noreturn]] void fail(const std::string &message) { throw std::runtime_error(message); }
 
@@ -90,11 +94,9 @@ namespace minlm {
         i += rest;
         return c;
     }
-
     struct Number {
         std::string text;
     };
-
     struct Json {
         using Object = std::unordered_map<std::string, Json>;
         using Array = std::vector<Json>;
@@ -124,7 +126,6 @@ namespace minlm {
             return std::stof(s);
         }
     };
-
     class JsonParser {
         std::string_view text_;
         size_t pos_ = 0;
@@ -274,7 +275,6 @@ namespace minlm {
                (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f ||
                c == 0x205f || c == 0x3000;
     }
-
     struct Rune {
         uint32_t cp;
         size_t start;
@@ -335,18 +335,15 @@ namespace minlm {
     uint64_t pair_key(int first, int second) {
         return (uint64_t{static_cast<uint32_t>(first)} << 32) | static_cast<uint32_t>(second);
     }
-
     struct ToolDefinitions {
         using Parameters = std::unordered_map<std::string, bool>;
         std::unordered_map<std::string, Parameters> functions;
         std::string description;
     };
-
     struct ToolCall {
         std::string name;
         std::map<std::string, Json> arguments;
     };
-
     struct ToolParser {
         std::string_view marker;
         bool (*is_special)(std::string_view);
@@ -365,9 +362,9 @@ namespace minlm {
     };
 
     const ToolParser &minicpm_tools();
+    const ToolParser &qwen35_tools();
 
     struct Config;
-
     class Tokenizer {
         struct Merge {
             size_t rank;
@@ -573,9 +570,6 @@ namespace minlm {
             return result;
         }
     };
-
-    enum class Architecture { qwen3, olmoe, minicpmv, minicpm5 };
-
     struct Config {
         Architecture architecture;
         size_t hidden, intermediate, layers, heads, kv_heads, head_dim, vocab, context;
@@ -587,17 +581,19 @@ namespace minlm {
         Tokens eos_tokens;
         float epsilon, theta;
         bool tied, normalize_router_weights = false;
+        bool hybrid() const { return architecture == Architecture::qwen35; }
         const ToolParser *tool_parser() const {
+            if (architecture == Architecture::qwen35) return &qwen35_tools();
             return architecture == Architecture::minicpm5 ? &minicpm_tools() : nullptr;
         }
         std::shared_ptr<const Json> vision;
         explicit Config(Json root) {
             const auto &type = root.at("model_type").string();
-            check(type == "qwen3" || type == "olmoe" || type == "minicpmv4_7" || type == "llama", "Unsupported model type " + type);
-            architecture = type == "minicpmv4_7" ? Architecture::minicpmv :
+            check(type == "qwen3" || type == "qwen3_5" || type == "olmoe" || type == "llama", "Unsupported model type " + type);
+            architecture = type == "qwen3_5" ? Architecture::qwen35 :
                            type == "qwen3" ? Architecture::qwen3 :
                            type == "llama" ? Architecture::minicpm5 : Architecture::olmoe;
-            const auto &json = architecture == Architecture::minicpmv ? root.at("text_config") : root;
+            const auto &json = hybrid() ? root.at("text_config") : root;
             const auto *rope_scaling = json.find("rope_scaling");
             const auto *attention_bias = json.find("attention_bias");
             const auto *mlp_bias = json.find("mlp_bias");
@@ -649,15 +645,15 @@ namespace minlm {
             epsilon = json.at("rms_norm_eps").real();
             rotary_dim = head_dim;
             kv_layers = layers;
-            if (architecture == Architecture::minicpmv) {
+            if (hybrid()) {
                 check(json.at("model_type").string() == "qwen3_5_text" && json.at("attn_output_gate").boolean(),
-                      "Unsupported MiniCPM-V text backbone");
+                      "Unsupported Qwen3.5 text backbone");
                 const auto &rope = json.at("rope_parameters");
-                check(rope.at("rope_type").string() == "default", "Unsupported MiniCPM-V RoPE scaling");
+                check(rope.at("rope_type").string() == "default", "Unsupported Qwen3.5 RoPE scaling");
                 auto fraction = rope.at("partial_rotary_factor").real();
-                check(fraction > 0 && fraction <= 1, "Invalid MiniCPM-V rotary factor");
+                check(fraction > 0 && fraction <= 1, "Invalid Qwen3.5 rotary factor");
                 rotary_dim = static_cast<size_t>(head_dim * fraction);
-                check(rotary_dim > 0 && rotary_dim % 2 == 0, "Invalid MiniCPM-V rotary dimensions");
+                check(rotary_dim > 0 && rotary_dim % 2 == 0, "Invalid Qwen3.5 rotary dimensions");
                 theta = rope.at("rope_theta").real();
                 linear_k_heads = size("linear_num_key_heads");
                 linear_v_heads = size("linear_num_value_heads");
@@ -666,23 +662,23 @@ namespace minlm {
                 conv_width = size("linear_conv_kernel_dim");
                 check(linear_v_heads % linear_k_heads == 0 &&
                       std::max({linear_k_heads, linear_v_heads, linear_k_dim, linear_v_dim, conv_width}) <= 1024,
-                      "Invalid MiniCPM-V linear attention dimensions");
+                      "Invalid Qwen3.5 linear attention dimensions");
                 for (const auto &layer : json.at("layer_types").array()) {
                     const auto &kind = layer.string();
                     check(kind == "linear_attention" || kind == "full_attention", "Unsupported decoder layer " + kind);
                     linear_layers.push_back(kind == "linear_attention");
                 }
-                check(linear_layers.size() == layers, "Incorrect MiniCPM-V layer count");
+                check(linear_layers.size() == layers, "Incorrect Qwen3.5 layer count");
                 kv_layers = static_cast<size_t>(std::count(linear_layers.begin(), linear_layers.end(), false));
-                check(kv_layers > 0, "MiniCPM-V requires full attention layers");
+                check(kv_layers > 0, "Qwen3.5 requires full attention layers");
             } else {
                 theta = json.at("rope_theta").real();
             }
-            tied = json.at("tie_word_embeddings").boolean();
+            tied = (json.find("tie_word_embeddings") ? json : root).at("tie_word_embeddings").boolean();
             check(heads % kv_heads == 0 && head_dim % 2 == 0 &&
                       std::isfinite(epsilon) && epsilon > 0 && std::isfinite(theta) && theta > 0,
                   "Invalid attention configuration");
-            if (architecture == Architecture::minicpmv) vision = std::make_shared<Json>(std::move(root));
+            if (hybrid() && root.find("vision_config")) vision = std::make_shared<Json>(std::move(root));
         }
     };
 
@@ -696,7 +692,6 @@ namespace minlm {
     constexpr std::string_view int8_format = "minlm-rowwise-int8-v1";
 
     std::string scale_name(const std::string &name) { return name + ".minlm_scale"; }
-
     struct Weight {
         size_t columns = 0;
         size_t rows = 0;
@@ -709,7 +704,6 @@ namespace minlm {
             return bf16.empty() ? fp32[i] : bf16_float(bf16[i]);
         }
     };
-
     class SafeTensors {
         std::ifstream file_;
         Json directory_;
@@ -754,9 +748,10 @@ namespace minlm {
         Weight load_weight(const std::string &name, size_t rows, size_t columns = 0, bool depthwise = false, size_t patch = 0) {
             const auto &tensor = directory_.at(name);
             const auto &shape = tensor.at("shape").array();
-            check(shape.size() == (patch ? 4u : depthwise ? 3u : columns ? 2u : 1u) && shape[0].integer() == rows &&
-                      (patch ? shape[1].integer() == 3 && shape[2].integer() == patch && shape[3].integer() == patch : depthwise ? shape[1].integer() == 1 && shape[2].integer() == columns :
-                                   !columns || shape[1].integer() == columns),
+            size_t rank = patch ? 5 : depthwise ? 3 : columns ? 2 : 1;
+            check(shape.size() == rank && shape[0].integer() == rows &&
+                  (patch ? shape[1].integer() == 3 && shape[2].integer() == 2 && shape[rank - 2].integer() == patch && shape.back().integer() == patch &&
+                           columns == 6 * patch * patch : depthwise ? shape[1].integer() == 1 && shape[2].integer() == columns : !columns || shape[1].integer() == columns),
                   "Unexpected shape for " + name);
             const auto &offsets = tensor.at("data_offsets").array();
             const auto &dtype = tensor.at("dtype").string();
@@ -765,13 +760,9 @@ namespace minlm {
             auto first = offsets[0].integer();
             auto last = offsets[1].integer();
             uint64_t count = uint64_t{rows} * (columns ? columns : 1);
-            size_t item_size = dtype == "I8" ? 1 : dtype == "BF16" ? 2
-                                                                   : 4;
-            check(last >= first && last <= data_size_ && count == (last - first) / item_size &&
-                      (last - first) % item_size == 0 &&
-                      count <= std::numeric_limits<size_t>::max() / item_size &&
-                      first + data_start_ <= static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()),
-                  "Invalid data offsets for " + name);
+            size_t item_size = dtype == "I8" ? 1 : dtype == "BF16" ? 2 : 4;
+            check(last >= first && last <= data_size_ && count == (last - first) / item_size && (last - first) % item_size == 0 && count <= std::numeric_limits<size_t>::max() / item_size &&
+                      first + data_start_ <= static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()), "Invalid data offsets for " + name);
             file_.seekg(static_cast<std::streamoff>(first + data_start_));
             check(static_cast<bool>(file_), "Cannot seek to tensor " + name);
             Weight result;
@@ -783,11 +774,8 @@ namespace minlm {
                 check(columns != 0 && format && format->string() == int8_format, "Unsupported INT8 layout for " + name);
                 read_values(result.int8, static_cast<size_t>(count));
                 auto scale = load_weight(scale_name(name), rows);
-                check(scale.fp32.size() == rows &&
-                          std::all_of(scale.fp32.begin(), scale.fp32.end(),
-                                      [](float value)
-                                      { return std::isfinite(value) && value >= 0; }),
-                      "Invalid INT8 scales for " + name);
+                check(scale.fp32.size() == rows && std::all_of(scale.fp32.begin(), scale.fp32.end(), [](float value) { return std::isfinite(value) && value >= 0; }),
+                        "Invalid INT8 scales for " + name);
                 result.scales = std::move(scale.fp32);
             } else if (dtype == "BF16") {
                 read_values(result.bf16, static_cast<size_t>(count));
@@ -805,7 +793,6 @@ namespace minlm {
               "Invalid SafeTensors shard filename " + name);
         return name;
     }
-
     class ModelWeights {
         fs::path directory_;
         std::optional<Json> index_;
@@ -816,6 +803,10 @@ namespace minlm {
             auto index = directory_ / "model.safetensors.index.json";
             if (fs::exists(index)) index_ = read_json(index);
         }
+        bool contains(const std::string &name) {
+            if (index_) return index_->at("weight_map").find(name) != nullptr;
+            return shards_.try_emplace("model.safetensors", directory_ / "model.safetensors").first->second.tensors().contains(name);
+        }
         Weight load_weight(const std::string &name, size_t rows, size_t columns = 0, bool depthwise = false, size_t patch = 0) {
             std::string shard = "model.safetensors";
             if (index_) shard = checked_shard_name(index_->at("weight_map").at(name).string());
@@ -824,15 +815,14 @@ namespace minlm {
             return it->second.load_weight(name, rows, columns, depthwise, patch);
         }
     };
-
     class Workers {
         std::mutex mutex_;
         std::condition_variable ready_, done_;
         std::vector<std::thread> threads_;
-        std::function<void(size_t)> job_;
+        std::function<void()> job_;
         size_t generation_ = 0, pending_ = 0, lanes_;
         bool stopped_ = false;
-        void loop(size_t lane) {
+        void loop() {
             std::unique_lock lock(mutex_);
             size_t seen = 0;
             while (true) {
@@ -840,7 +830,7 @@ namespace minlm {
                 if (stopped_) return;
                 seen = generation_;
                 lock.unlock();
-                job_(lane);
+                job_();
                 lock.lock();
                 if (--pending_ == 0) done_.notify_one();
             }
@@ -859,7 +849,7 @@ namespace minlm {
             threads_.reserve(lanes - 1);
             try {
                 for (size_t i = 1; i < lanes; ++i)
-                    threads_.emplace_back([this, i] { loop(i); });
+                    threads_.emplace_back([this] { loop(); });
             } catch (...) {
                 stop();
                 throw;
@@ -873,21 +863,30 @@ namespace minlm {
             if (lanes_ == 1 || count < 2) {
                 work(0, count);
                 return;
-            } {
+            }
+            // Let faster cores pick up remaining blocks without a barrier per block.
+            std::atomic<size_t> next{0};
+            const size_t chunk = count <= 64 ? 1 : 16 * (1 + (count - 1) / (lanes_ * 16 * 16));
+            auto run = [&] {
+                for (;;) {
+                    size_t first = next.fetch_add(chunk, std::memory_order_relaxed);
+                    if (first >= count) return;
+                    work(first, std::min(first + chunk, count));
+                }
+            };
+            {
                 std::lock_guard lock(mutex_);
-                job_ = [&, count](size_t lane)
-                { work(count * lane / lanes_, count * (lane + 1) / lanes_); };
+                job_ = std::ref(run);
                 pending_ = threads_.size();
                 ++generation_;
             }
             ready_.notify_all();
-            job_(0);
+            job_();
             std::unique_lock lock(mutex_);
             done_.wait(lock, [&] { return pending_ == 0; });
             job_ = {};
         }
     };
-
     class BlockManager {
     public:
         static constexpr size_t page_tokens = 16;
@@ -975,26 +974,10 @@ namespace minlm {
             return pages_[page].data.data() + (layer * 2 + value) * plane_ + slot * width_;
         }
     };
-
-    struct ImageFeatures {
+    struct EncodedImage {
         size_t height, width;
         Floats embeddings;
-    };
-
-    struct EncodedImage {
-        size_t rows = 0, columns = 0;
-        std::vector<ImageFeatures> crops;
-    };
-
-    struct ImagePosition {
-        size_t row, column, crop, patch;
-        bool has_embedding() const { return crop != std::numeric_limits<size_t>::max(); }
-    };
-
-    struct ImageCanvas {
-        size_t height, width;
-        std::shared_ptr<const EncodedImage> image;
-        std::vector<ImagePosition> positions;
+        size_t tokens() const { return height * width; }
     };
     class BlockTable {
         static constexpr size_t block = BlockManager::page_tokens;
@@ -1011,7 +994,7 @@ namespace minlm {
     public:
         struct VisionInput {
             size_t marker;
-            std::shared_ptr<const ImageCanvas> canvas;
+            std::shared_ptr<const EncodedImage> image;
         };
         std::optional<VisionInput> vision;
         explicit BlockTable(BlockManager &pool) : pool_(pool) {}
@@ -1107,10 +1090,14 @@ namespace minlm {
         };
 
         virtual void linear(const Weight &weight, std::span<const float> input, std::span<float> output) = 0;
-        virtual void project_qkv(const Weight &q, const Weight &k, const Weight &v,
-                         std::span<const float> input, Floats &queries, Floats &keys, Floats &values) = 0;
+        struct Projection { const Weight &weight; Floats &output; };
+        virtual void project_many(std::span<const float> input, std::initializer_list<Projection> projections) = 0;
         virtual void linear_groups(std::span<const LinearGroup> groups, std::span<const size_t> active = {}) = 0;
         virtual void linear_batch(const Weight &weight, std::span<const float> input, std::span<float> output) = 0;
+        void project(const Weight &weight, std::span<const float> input, std::span<float> output) {
+            if (input.size() == weight.columns) linear(weight, input, output);
+            else linear_batch(weight, input, output);
+        }
         virtual void embedding(const Weight &weight, int token, std::span<float> output) = 0;
         virtual void rms_forward(std::span<const float> input, const Weight &weight, float epsilon,
                                 std::span<float> output) = 0;
@@ -1120,6 +1107,10 @@ namespace minlm {
         virtual void attention(const Config &config, const BlockTable &cache, size_t layer,
                               size_t position, std::span<const float> q, std::span<const float> k,
                               std::span<const float> v, std::span<float> output, Floats &scores) = 0;
+        virtual void gate_up_batch(const Weight &gate, const Weight &up, std::span<const float> input,
+                                   std::span<float> output) = 0;
+        virtual void gate_up(const Weight &gate, const Weight &up, std::span<const float> input,
+                             std::span<float> g, std::span<float> u) = 0;
         virtual void swiglu(std::span<float> gate, std::span<const float> up) = 0;
         virtual void add(Floats &destination, const Floats &residual) = 0;
         virtual void parallel_ranges(size_t count, const RangeWork &work) = 0;
@@ -1128,42 +1119,70 @@ namespace minlm {
     };
     class CPU final : public Backend {
         Workers workers_;
+        static float multiply_add(float x, float y, float sum) {
+#ifdef FP_FAST_FMAF
+            return std::fma(x, y, sum);
+#else
+            return x * y + sum;
+#endif
+        }
+        template <class T>
+        static float load(T value) {
+            if constexpr (std::is_same_v<T, uint16_t>) return bf16_float(value);
+            else return static_cast<float>(value);
+        }
         template <class T>
         static float dot(const T *weights, const float *values, size_t count) {
-            auto load = [](T value) {
-                if constexpr (sizeof(T) == 2)
-                    return bf16_float(value);
-                else return value;
-            };
-            float a = 0, b = 0, c = 0, d = 0;
+            std::array<float, 4> sum{};
             size_t j = 0;
-            for (; j + 3 < count; j += 4) {
-                a += load(weights[j]) * values[j];
-                b += load(weights[j + 1]) * values[j + 1];
-                c += load(weights[j + 2]) * values[j + 2];
-                d += load(weights[j + 3]) * values[j + 3];
-            }
-            for (; j < count; ++j) a += load(weights[j]) * values[j];
-            return (a + b) + (c + d);
+            for (; j + 3 < count; j += 4)
+                for (size_t k = 0; k < 4; ++k)
+                    sum[k] = multiply_add(load(weights[j + k]), values[j + k], sum[k]);
+            for (; j < count; ++j) sum[0] += load(weights[j]) * values[j];
+            return (sum[0] + sum[1]) + (sum[2] + sum[3]);
         }
 
     public:
         explicit CPU(size_t threads) : workers_(threads) {}
         static void linear_rows(const Weight &weight, std::span<const float> input,
                                 size_t first, std::span<float> output) {
-            if (!weight.int8.empty()) {
-                for (size_t i = 0; i < output.size(); ++i) {
-                    size_t row = first + i;
-                    output[i] = dot(weight.int8.data() + row * weight.columns, input.data(), weight.columns) *
-                                weight.scales[row];
+            // Wide independent accumulators let the compiler vectorize INT8 conversion and MACs.
+            constexpr size_t lanes = 64;
+            if (!weight.int8.empty() && weight.columns % lanes == 0) {
+                for (size_t row = 0; row < output.size(); ++row) {
+                    const auto *w = weight.int8.data() + (first + row) * weight.columns;
+                    float sum[lanes]{};
+                    for (size_t j = 0; j < weight.columns; j += lanes)
+                        for (size_t k = 0; k < lanes; ++k)
+                            sum[k] += float(w[j + k]) * input[j + k];
+                    for (size_t step = lanes / 2; step; step /= 2)
+                        for (size_t k = 0; k < step; ++k) sum[k] += sum[k + step];
+                    output[row] = sum[0] * weight.scales[first + row];
                 }
-            } else if (weight.bf16.empty()) {
-                for (size_t i = 0; i < output.size(); ++i)
-                    output[i] = dot(weight.fp32.data() + (first + i) * weight.columns, input.data(), weight.columns);
-            } else {
-                for (size_t i = 0; i < output.size(); ++i)
-                    output[i] = dot(weight.bf16.data() + (first + i) * weight.columns, input.data(), weight.columns);
+                return;
             }
+            auto project = [&](const auto *weights, const float *scales) {
+                size_t n = weight.columns, row = 0;
+                if (n % 4 == 0) {
+                    for (; row + 4 <= output.size(); row += 4) {
+                        float sum[4][4]{};
+                        auto *w = weights + (first + row) * n;
+                        for (size_t j = 0; j < n; j += 4)
+                            for (size_t i = 0; i < 4; ++i)
+                                for (size_t k = 0; k < 4; ++k)
+                                    sum[i][k] = multiply_add(load(w[i * n + j + k]), input[j + k], sum[i][k]);
+                        for (size_t i = 0; i < 4; ++i) {
+                            auto &v = sum[i];
+                            output[row + i] = ((v[0] + v[1]) + (v[2] + v[3])) * (scales ? scales[first + row + i] : 1);
+                        }
+                    }
+                }
+                for (; row < output.size(); ++row)
+                    output[row] = dot(weights + (first + row) * n, input.data(), n) * (scales ? scales[first + row] : 1);
+            };
+            if (!weight.int8.empty()) project(weight.int8.data(), weight.scales.data());
+            else if (!weight.bf16.empty()) project(weight.bf16.data(), nullptr);
+            else project(weight.fp32.data(), nullptr);
         }
         void parallel_ranges(size_t count, const RangeWork &work) override { workers_.rows(count, work); }
         void project_experts(std::span<const DenseMLP> experts, std::span<const size_t> chosen,
@@ -1172,17 +1191,24 @@ namespace minlm {
             workers_.rows(weight.rows, [&](size_t first, size_t last)
                           { linear_rows(weight, input, first, output.subspan(first, last - first)); });
         }
-        void project_qkv(const Weight &q, const Weight &k, const Weight &v,
-                         std::span<const float> input, Floats &queries, Floats &keys, Floats &values) override {
-            workers_.rows(q.rows + k.rows + v.rows, [&](size_t first, size_t last) {
-            auto project = [&](const Weight& weight, size_t offset, Floats& output) {
-                size_t begin = std::max(first, offset), end = std::min(last, offset + weight.rows);
-                if (begin < end)
-                    linear_rows(weight, input, begin - offset, std::span(output).subspan(begin - offset, end - begin));
-            };
-            project(q, 0, queries);
-            project(k, q.rows, keys);
-            project(v, q.rows + k.rows, values); });
+        void project_many(std::span<const float> input, std::initializer_list<Projection> projections) override {
+            size_t rows = 0;
+            for (auto [w, out] : projections) {
+                size_t count = input.size() / w.columns;
+                out.resize(count * w.rows);
+                if (count == 1) rows += w.rows;
+                else linear_batch(w, input, out);
+            }
+            if (!rows) return;
+            workers_.rows(rows, [&](size_t first, size_t last) {
+                size_t offset = 0;
+                for (auto [w, out] : projections) {
+                    size_t begin = std::max(first, offset), end = std::min(last, offset + w.rows);
+                    if (begin < end)
+                        linear_rows(w, input, begin - offset, std::span(out).subspan(begin - offset, end - begin));
+                    offset += w.rows;
+                }
+            });
         }
         template <class Work>
         void expert_rows(size_t experts, size_t width, Work work) {
@@ -1196,17 +1222,49 @@ namespace minlm {
             } });
         }
     private:
+        Floats packed_;
+        // Interleave token inputs once per projection. Each weight feeds a full tile.
+        static constexpr size_t packed_tokens = 16;
+        template <class T>
+        static void packed_row(const T *weights, size_t width, const float *input, float *out, size_t stride, float scale) {
+            constexpr size_t N = packed_tokens;
+            float sum[4][N]{};
+            for (size_t col = 0; col < width; col += 4) {
+                for (size_t k = 0; k < 4; ++k) {
+                    float w = load(weights[col + k]);
+                    for (size_t i = 0; i < N; ++i)
+                        sum[k][i] = multiply_add(w, input[(col + k) * N + i], sum[k][i]);
+                }
+            }
+            for (size_t i = 0; i < N; ++i)
+                out[i * stride] = ((sum[0][i] + sum[1][i]) + (sum[2][i] + sum[3][i])) * scale;
+        }
+        void pack_inputs(std::span<const float> input, size_t columns) {
+            constexpr size_t N = packed_tokens;
+            size_t tail = input.size() / columns % N;
+            size_t full = input.size() - tail * columns;
+            packed_.resize(full + (tail ? N * columns : 0));
+            for (size_t base = 0; base < full; base += N * columns)
+                for (size_t col = 0; col < columns; ++col)
+                    for (size_t i = 0; i < N; ++i)
+                        packed_[base + col * N + i] = input[base + i * columns + col];
+            if (tail)
+                for (size_t col = 0; col < columns; ++col)
+                    for (size_t i = 0; i < N; ++i)
+                        packed_[full + col * N + i] = i < tail ? input[full + i * columns + col] : 0.f;
+        }
+        static void project_packed(const Weight &w, size_t row, const float *x, float *y, size_t stride) {
+            size_t offset = row * w.columns;
+            if (!w.int8.empty()) packed_row(w.int8.data() + offset, w.columns, x, y, stride, w.scales[row]);
+            else if (!w.bf16.empty()) packed_row(w.bf16.data() + offset, w.columns, x, y, stride, 1);
+            else packed_row(w.fp32.data() + offset, w.columns, x, y, stride, 1);
+        }
         static constexpr size_t token_tile = 4;
         template <size_t Count, class T>
         static void linear_tile(const T *weights, size_t columns, float scale, size_t row,
                                 const LinearSample *samples) {
             std::array<std::array<float, 4>, Count> sums{};
             size_t col = 0;
-            auto load = [](T value) {
-                if constexpr (std::is_same_v<T, uint16_t>)
-                    return bf16_float(value);
-                else return static_cast<float>(value);
-            };
             for (; col + 3 < columns; col += 4) {
                 float a = load(weights[col]), b = load(weights[col + 1]);
                 float c = load(weights[col + 2]), d = load(weights[col + 3]);
@@ -1249,28 +1307,72 @@ namespace minlm {
             }
         }
 
+        static void project_samples(const Weight &w, size_t row, std::span<const LinearSample> samples, size_t dest) {
+            size_t offset = row * w.columns;
+            if (!w.int8.empty()) linear_batch_row(w.int8.data() + offset, w.columns, w.scales[row], dest, samples);
+            else if (!w.bf16.empty()) linear_batch_row(w.bf16.data() + offset, w.columns, 1.0f, dest, samples);
+            else linear_batch_row(w.fp32.data() + offset, w.columns, 1.0f, dest, samples);
+        }
+        template <bool Fused>
+        void project_batch(const Weight &w, std::span<const float> input, std::span<float> output,
+                           const Weight *up = nullptr) {
+            const size_t count = input.size() / w.columns;
+            // Keep up to one small tile on the direct kernel. Pad larger tails only in scratch.
+            const size_t tail = count % packed_tokens;
+            const size_t packed = w.columns % 4 ? 0 : count - (tail <= token_tile ? tail : 0);
+            if (packed) pack_inputs(input.first(packed * w.columns), w.columns);
+            workers_.rows(w.rows, [&](size_t first, size_t last) {
+                for (size_t row = first; row < last; ++row) {
+                    float g[packed_tokens], u[packed_tokens];
+                    for (size_t t = 0; t < packed; t += packed_tokens) {
+                        const float *x = packed_.data() + t * w.columns;
+                        float *y = output.data() + t * w.rows + row;
+                        size_t n = std::min(packed_tokens, packed - t);
+                        if (!Fused && n == packed_tokens) {
+                            project_packed(w, row, x, y, w.rows);
+                            continue;
+                        }
+                        project_packed(w, row, x, g, 1);
+                        if constexpr (Fused) {
+                            project_packed(*up, row, x, u, 1);
+                            swiglu({g, n}, {u, n});
+                        }
+                        for (size_t i = 0; i < n; ++i) y[i * w.rows] = g[i];
+                    }
+                }
+                for (size_t t = packed; t < count; t += packed_tokens) {
+                    size_t n = std::min(packed_tokens, count - t);
+                    LinearSample a[packed_tokens], b[packed_tokens];
+                    float g[packed_tokens], u[packed_tokens];
+                    for (size_t i = 0; i < n; ++i) {
+                        const float *x = input.data() + (t + i) * w.columns;
+                        a[i] = {x, Fused ? g + i : output.data() + (t + i) * w.rows};
+                        if constexpr (Fused) b[i] = {x, u + i};
+                    }
+                    for (size_t row = first; row < last; ++row) {
+                        project_samples(w, row, {a, n}, Fused ? 0 : row);
+                        if constexpr (Fused) {
+                            project_samples(*up, row, {b, n}, 0);
+                            swiglu({g, n}, {u, n});
+                            for (size_t i = 0; i < n; ++i) output[(t + i) * w.rows + row] = g[i];
+                        }
+                    }
+                }
+            });
+        }
+
     public:
         void linear_groups(std::span<const LinearGroup> groups, std::span<const size_t> active = {}) override {
             if (groups.empty()) return;
             size_t width = groups.front().weight->rows;
             expert_rows(active.empty() ? groups.size() : active.size(), width, [&](size_t group, size_t first, size_t, size_t count) {
-            const auto& batch = groups[active.empty() ? group : active[group]];
-            const auto& w = *batch.weight;
-            for (size_t row = first; row < first + count; ++row) {
-                size_t offset = row * w.columns;
-                if (!w.int8.empty())
-                    linear_batch_row(w.int8.data() + offset, w.columns, w.scales[row], row, batch.samples);
-                else if (!w.bf16.empty()) linear_batch_row(w.bf16.data() + offset, w.columns, 1.0f, row, batch.samples);
-                else linear_batch_row(w.fp32.data() + offset, w.columns, 1.0f, row, batch.samples);
-            } });
+                const auto &batch = groups[active.empty() ? group : active[group]];
+                for (size_t row = first; row < first + count; ++row)
+                    project_samples(*batch.weight, row, batch.samples, row);
+            });
         }
         void linear_batch(const Weight &weight, std::span<const float> input, std::span<float> output) override {
-            LinearGroup group{&weight, {}};
-            size_t count = input.size() / weight.columns;
-            group.samples.reserve(count);
-            for (size_t token = 0; token < count; ++token)
-                group.samples.push_back({input.data() + token * weight.columns, output.data() + token * weight.rows});
-            linear_groups(std::span(&group, 1));
+            project_batch<false>(weight, input, output);
         }
         void embedding(const Weight &weight, int token, std::span<float> output) override {
             size_t first = static_cast<size_t>(token) * weight.columns;
@@ -1353,6 +1455,19 @@ namespace minlm {
                 first += heads;
             }
         }
+        void gate_up_batch(const Weight &gate, const Weight &up, std::span<const float> input,
+                           std::span<float> output) override {
+            project_batch<true>(gate, input, output, &up);
+        }
+        void gate_up(const Weight &gate, const Weight &up, std::span<const float> input,
+                     std::span<float> g, std::span<float> u) override {
+            workers_.rows(gate.rows, [&](size_t first, size_t last) {
+                auto a = g.subspan(first, last - first), b = u.subspan(first, last - first);
+                linear_rows(gate, input, first, a);
+                linear_rows(up, input, first, b);
+                swiglu(a, b);
+            });
+        }
         void swiglu(std::span<float> gate, std::span<const float> up) override {
             for (size_t i = 0; i < gate.size(); ++i) gate[i] = gate[i] / (1 + std::exp(-gate[i])) * up[i];
         }
@@ -1371,10 +1486,13 @@ namespace minlm {
               up(file.load_weight(prefix + "up_proj.weight", config.intermediate, config.hidden)),
               down(file.load_weight(prefix + "down_proj.weight", config.hidden, config.intermediate)) {}
         void forward(Backend &backend, const Floats &input, Floats &output, Floats &g, Floats &u) const {
-            backend.linear(gate, input, g);
-            backend.linear(up, input, u);
-            backend.swiglu(g, u);
+            backend.gate_up(gate, up, input, g, u);
             backend.linear(down, g, output);
+        }
+        void forward_batch(Backend &backend, std::span<const float> input, std::span<float> output, Floats &g) const {
+            g.resize(input.size() / gate.columns * gate.rows);
+            backend.gate_up_batch(gate, up, input, g);
+            backend.linear_batch(down, g, output);
         }
     };
     struct BatchWorkspace {
@@ -1392,8 +1510,7 @@ namespace minlm {
               expert_ids(config.experts) {}
     };
 
-    void CPU::project_experts(std::span<const DenseMLP> experts, std::span<const size_t> chosen,
-                              const Floats &input, size_t hidden, MLPWorkspace &work) {
+    void CPU::project_experts(std::span<const DenseMLP> experts, std::span<const size_t> chosen, const Floats &input, size_t hidden, MLPWorkspace &work) {
         size_t intermediate = experts.front().gate.rows;
         auto gates = std::span(work.gate);
         auto ups = std::span(work.up);
@@ -1556,14 +1673,7 @@ namespace minlm {
         void feed_forward_batch(Backend &backend, std::span<const float> input,
                                 std::span<float> output, size_t count, BatchWorkspace &work) const {
             if (const auto *dense = std::get_if<DenseMLP>(&mlp)) {
-                auto &gate = work.gate;
-                auto &up = work.up;
-                gate.resize(count * dense->gate.rows);
-                up.resize(gate.size());
-                backend.linear_batch(dense->gate, input, gate);
-                backend.linear_batch(dense->up, input, up);
-                backend.swiglu(gate, up);
-                backend.linear_batch(dense->down, gate, output);
+                dense->forward_batch(backend, input, output, work.gate);
             } else {
                 std::get<SparseMLP>(mlp).forward_batch(backend, input, output, count, work);
             }
@@ -1577,7 +1687,7 @@ namespace minlm {
         virtual bool supports_session_cache() const { return false; }
         virtual bool supports_vision() const { return false; }
         virtual void load_vision_encoder() {}
-        virtual std::shared_ptr<const EncodedImage> encode_image(RgbImage &&, size_t) {
+        virtual std::shared_ptr<const EncodedImage> encode_image(RgbImage &&) {
             fail("Image input is unsupported");
         }
         virtual void print_image_stats(std::ostream &) const {}
@@ -1633,7 +1743,7 @@ namespace minlm {
                 const auto &layer = layers_[i];
                 const auto &attention = layer.attention;
                 backend_->rms_forward(x_, layer.input_norm, c.epsilon, normalized_);
-                backend_->project_qkv(attention.q, attention.k, attention.v, normalized_, q_, k_, v_);
+                backend_->project_many(normalized_, {{attention.q, q_}, {attention.k, k_}, {attention.v, v_}});
                 attention.normalize_qk(*backend_, q_, k_, c.epsilon);
                 backend_->apply_rotary_emb(q_, sin_, cos_);
                 backend_->apply_rotary_emb(k_, sin_, cos_);
@@ -1753,6 +1863,8 @@ namespace minlm {
     }
 
     float sigmoid(float value) { return 1.0f / (1.0f + std::exp(-value)); }
+    // Both attention variants use these buffers one layer at a time.
+    using AttentionWorkspace = std::array<Floats, 6>;
     struct DeltaAttention {
         Weight qkv, z, beta, decay, conv, decay_log, dt_bias, norm, out;
 
@@ -1769,72 +1881,84 @@ namespace minlm {
               out(file.load_weight(p + "out_proj.weight", c.hidden, z.rows)) {}
 
         void forward(Backend &backend, const Config &c, BlockTable &state, size_t layer,
-                     const Floats &input, Floats &output) const {
+                     const Floats &input, Floats &output, AttentionWorkspace &work) const {
             size_t kdim = c.linear_k_dim, vdim = c.linear_v_dim, kernel = c.conv_width;
             size_t key_width = c.linear_k_heads * kdim;
             size_t conv_size = qkv.rows * kernel;
             auto &memory = state.recurrent_state(layer, conv_size + c.linear_v_heads * kdim * vdim);
-            Floats projected(qkv.rows), gate(z.rows), b(beta.rows), a(decay.rows), mixed(z.rows), delta(vdim);
-            backend.linear(qkv, input, projected);
-            backend.linear(z, input, gate);
-            backend.linear(beta, input, b);
-            backend.linear(decay, input, a);
-            for (size_t channel = 0; channel < qkv.rows; ++channel) {
-                size_t base = channel * kernel;
-                auto *window = memory.data() + base;
-                std::move(window + 1, window + kernel, window);
-                window[kernel - 1] = projected[channel];
-                float sum = 0;
-                for (size_t tap = 0; tap < kernel; ++tap) sum += window[tap] * conv.at(base + tap);
-                projected[channel] = sum * sigmoid(sum);
-            }
-            for (size_t head = 0; head < c.linear_k_heads; ++head) {
-                auto q = std::span(projected).subspan(head * kdim, kdim);
-                auto k = std::span(projected).subspan(key_width + head * kdim, kdim);
-                float q2 = 0, k2 = 0;
-                for (size_t i = 0; i < kdim; ++i) {
-                    q2 += q[i] * q[i];
-                    k2 += k[i] * k[i];
+            size_t count = input.size() / c.hidden;
+            auto &projections = work[0], &gates = work[1], &betas = work[2], &decays = work[3];
+            auto &outputs = work[4], &scratch = work[5];
+            backend.project_many(input, {{qkv, projections}, {z, gates}, {beta, betas}, {decay, decays}});
+            outputs.assign(count * z.rows, 0.0f);
+            scratch.resize(z.rows);
+            for (size_t t = 0; t < count; ++t) {
+                auto projected = std::span(projections).subspan(t * qkv.rows, qkv.rows);
+                for (size_t channel = 0; channel < qkv.rows; ++channel) {
+                    size_t base = channel * kernel;
+                    auto *window = memory.data() + base;
+                    std::move(window + 1, window + kernel, window);
+                    window[kernel - 1] = projected[channel];
+                    float sum = 0;
+                    for (size_t tap = 0; tap < kernel; ++tap) sum += window[tap] * conv.at(base + tap);
+                    projected[channel] = sum * sigmoid(sum);
                 }
-                float qscale = 1.0f / (std::sqrt(q2 + 1e-6f) * std::sqrt(static_cast<float>(kdim)));
-                float kscale = 1.0f / std::sqrt(k2 + 1e-6f);
-                for (size_t i = 0; i < kdim; ++i) {
-                    q[i] *= qscale;
-                    k[i] *= kscale;
-                }
-            }
-            for (size_t head = 0; head < c.linear_v_heads; ++head) {
-                size_t kh = head / (c.linear_v_heads / c.linear_k_heads);
-                const float *q = projected.data() + kh * kdim;
-                const float *k = projected.data() + key_width + kh * kdim;
-                const float *v = projected.data() + 2 * key_width + head * vdim;
-                auto result = std::span(mixed).subspan(head * vdim, vdim);
-                float rate = a[head] + dt_bias.at(head);
-                float softplus = std::max(rate, 0.0f) + std::log1p(std::exp(-std::abs(rate)));
-                float retain = std::exp(-std::exp(decay_log.at(head)) * softplus);
-                float update = sigmoid(b[head]);
-                float *matrix = memory.data() + conv_size + head * kdim * vdim;
-                std::fill(delta.begin(), delta.end(), 0.0f);
-                for (size_t i = 0; i < kdim; ++i)
-                    for (size_t j = 0; j < vdim; ++j) {
-                        auto &cell = matrix[i * vdim + j];
-                        cell *= retain;
-                        delta[j] += cell * k[i];
+                for (size_t head = 0; head < c.linear_k_heads; ++head) {
+                    auto q = projected.subspan(head * kdim, kdim);
+                    auto k = projected.subspan(key_width + head * kdim, kdim);
+                    float q2 = 0, k2 = 0;
+                    for (size_t i = 0; i < kdim; ++i) {
+                        q2 += q[i] * q[i];
+                        k2 += k[i] * k[i];
                     }
-                for (size_t j = 0; j < vdim; ++j) delta[j] = (v[j] - delta[j]) * update;
-                for (size_t i = 0; i < kdim; ++i)
-                    for (size_t j = 0; j < vdim; ++j) {
-                        auto &cell = matrix[i * vdim + j];
-                        cell += k[i] * delta[j];
-                        result[j] += q[i] * cell;
+                    float qscale = 1.0f / (std::sqrt(q2 + 1e-6f) * std::sqrt(static_cast<float>(kdim)));
+                    float kscale = 1.0f / std::sqrt(k2 + 1e-6f);
+                    for (size_t i = 0; i < kdim; ++i) {
+                        q[i] *= qscale;
+                        k[i] *= kscale;
                     }
-                backend.rms_forward(result, norm, c.epsilon, result);
-                for (size_t j = 0; j < vdim; ++j) {
-                    float g = gate[head * vdim + j];
-                    result[j] *= g * sigmoid(g);
                 }
             }
-            backend.linear(out, mixed, output);
+            // Heads are independent, but each head must update its state in token order.
+            backend.parallel_ranges(c.linear_v_heads, [&](size_t first, size_t last) {
+                for (size_t head = first; head < last; ++head) {
+                    auto delta = std::span(scratch).subspan(head * vdim, vdim);
+                    size_t kh = head / (c.linear_v_heads / c.linear_k_heads);
+                    for (size_t t = 0; t < count; ++t) {
+                        size_t index = t * c.linear_v_heads + head;
+                        const float *projected = projections.data() + t * qkv.rows;
+                        const float *q = projected + kh * kdim;
+                        const float *k = projected + key_width + kh * kdim;
+                        const float *v = projected + 2 * key_width + head * vdim;
+                        auto result = std::span(outputs).subspan(index * vdim, vdim);
+                        float rate = decays[index] + dt_bias.at(head);
+                        float softplus = std::max(rate, 0.0f) + std::log1p(std::exp(-std::abs(rate)));
+                        float retain = std::exp(-std::exp(decay_log.at(head)) * softplus);
+                        float update = sigmoid(betas[index]);
+                        float *matrix = memory.data() + conv_size + head * kdim * vdim;
+                        std::fill(delta.begin(), delta.end(), 0.0f);
+                        for (size_t i = 0; i < kdim; ++i)
+                            for (size_t j = 0; j < vdim; ++j) {
+                                auto &cell = matrix[i * vdim + j];
+                                cell *= retain;
+                                delta[j] += cell * k[i];
+                            }
+                        for (size_t j = 0; j < vdim; ++j) delta[j] = (v[j] - delta[j]) * update;
+                        for (size_t i = 0; i < kdim; ++i)
+                            for (size_t j = 0; j < vdim; ++j) {
+                                auto &cell = matrix[i * vdim + j];
+                                cell += k[i] * delta[j];
+                                result[j] += q[i] * cell;
+                            }
+                        backend.rms_forward(result, norm, c.epsilon, result);
+                        for (size_t j = 0; j < vdim; ++j) {
+                            float g = gates[index * vdim + j];
+                            result[j] *= g * sigmoid(g);
+                        }
+                    }
+                }
+            });
+            backend.project(out, outputs, output);
         }
     };
     struct GatedAttention {
@@ -1850,25 +1974,34 @@ namespace minlm {
 
         void forward(Backend &backend, const Config &c, const BlockTable &state, size_t layer,
                      size_t position, const Floats &input, Floats &output,
-                     const Floats &sin, const Floats &cos, Floats &scores) const {
-            Floats qg(q.rows), query(q.rows / 2), keys(k.rows), values(v.rows), attention(query.size());
-            backend.linear(q, input, qg);
-            backend.linear(k, input, keys);
-            backend.linear(v, input, values);
-            for (size_t h = 0; h < c.heads; ++h)
-                std::copy_n(qg.data() + 2 * h * c.head_dim, c.head_dim, query.data() + h * c.head_dim);
-            auto rotate = [&](Floats &projected, const Weight &weight) {
-                backend.rms_forward_in_groups(projected, weight, c.epsilon);
-                for (size_t offset = 0; offset < projected.size(); offset += c.head_dim)
-                    backend.apply_rotary_emb(std::span(projected).subspan(offset, c.rotary_dim), sin, cos);
-            };
-            rotate(query, q_norm);
-            rotate(keys, k_norm);
-            backend.attention(c, state, layer, position, query, keys, values, attention, scores);
-            for (size_t h = 0; h < c.heads; ++h)
-                for (size_t d = 0; d < c.head_dim; ++d)
-                    attention[h * c.head_dim + d] *= sigmoid(qg[(2 * h + 1) * c.head_dim + d]);
-            backend.linear(o, attention, output);
+                     const Floats &sin, const Floats &cos, Floats &scores, AttentionWorkspace &work) const {
+            size_t count = input.size() / c.hidden, width = q.rows / 2;
+            auto &[queries, all_keys, all_values, unused, outputs, query] = work;
+            backend.project_many(input, {{q, queries}, {k, all_keys}, {v, all_values}});
+            query.resize(width);
+            outputs.resize(count * width);
+            for (size_t t = 0; t < count; ++t) {
+                auto qg = std::span(queries).subspan(t * q.rows, q.rows);
+                auto keys = std::span(all_keys).subspan(t * k.rows, k.rows);
+                auto values = std::span(all_values).subspan(t * v.rows, v.rows);
+                auto attention = std::span(outputs).subspan(t * width, width);
+                size_t half = c.rotary_dim / 2;
+                for (size_t h = 0; h < c.heads; ++h)
+                    std::copy_n(qg.data() + 2 * h * c.head_dim, c.head_dim, query.data() + h * c.head_dim);
+                auto rotate = [&](std::span<float> projected, const Weight &weight) {
+                    backend.rms_forward_in_groups(projected, weight, c.epsilon);
+                    for (size_t offset = 0; offset < projected.size(); offset += c.head_dim)
+                        backend.apply_rotary_emb(projected.subspan(offset, c.rotary_dim),
+                                                  std::span(sin).subspan(t * half, half), std::span(cos).subspan(t * half, half));
+                };
+                rotate(query, q_norm);
+                rotate(keys, k_norm);
+                backend.attention(c, state, layer, position + t, query, keys, values, attention, scores);
+                for (size_t h = 0; h < c.heads; ++h)
+                    for (size_t d = 0; d < c.head_dim; ++d)
+                        attention[h * c.head_dim + d] *= sigmoid(qg[(2 * h + 1) * c.head_dim + d]);
+            }
+            backend.project(o, outputs, output);
         }
     };
     struct RgbImage {
@@ -1988,47 +2121,10 @@ namespace minlm {
             }
         }
     };
-    struct VisionAttention {
-        VisionLinear q, k, v, o;
-        VisionAttention(ModelWeights &file, const std::string &p, size_t width)
-            : q(file, p + "q_proj", width, width), k(file, p + "k_proj", width, width),
-              v(file, p + "v_proj", width, width), o(file, p + "out_proj", width, width) {}
-
-        Floats forward(Backend &backend, const Floats &x, size_t heads, size_t group) const {
-            size_t width = q.weight.rows, dim = width / heads, n = x.size() / width;
-            auto queries = q.forward(backend, x), keys = k.forward(backend, x), values = v.forward(backend, x);
-            float scale = 1.0f / std::sqrt(static_cast<float>(dim));
-            Floats mixed(x.size());
-            backend.parallel_ranges(n * heads, [&](size_t begin, size_t end) {
-                Floats score(group);
-                for (size_t task = begin; task < end; ++task) {
-                    size_t token = task / heads, head = task % heads;
-                    size_t start = token / group * group * width + head * dim;
-                    auto output = mixed.data() + token * width + head * dim;
-                    const float *query = queries.data() + token * width + head * dim;
-                    float maximum = -std::numeric_limits<float>::infinity();
-                    for (size_t j = 0; j < group; ++j) {
-                        const float *key = keys.data() + start + j * width;
-                        score[j] = std::inner_product(query, query + dim, key, 0.0f) * scale;
-                        maximum = std::max(maximum, score[j]);
-                    }
-                    float sum = 0;
-                    for (float &s : score) sum += (s = std::exp(s - maximum));
-                    for (size_t j = 0; j < group; ++j) {
-                        float probability = score[j] / sum;
-                        const float *value = values.data() + start + j * width;
-                        for (size_t d = 0; d < dim; ++d) output[d] += probability * value[d];
-                    }
-                }
-            });
-            return o.forward(backend, mixed);
-        }
-    };
     struct VisionMLP {
         VisionLinear up, down;
-        VisionMLP(ModelWeights &file, const std::string &p, size_t in, size_t inner, size_t out,
-                  const std::string &first, const std::string &second)
-            : up(file, p + first, in, inner), down(file, p + second, inner, out) {}
+        VisionMLP(ModelWeights &file, const std::string &p, size_t in, size_t inner, size_t out)
+            : up(file, p + "linear_fc1", in, inner), down(file, p + "linear_fc2", inner, out) {}
 
         Floats forward(Backend &backend, const Floats &x, bool approximate) const {
             auto h = up.forward(backend, x);
@@ -2038,170 +2134,133 @@ namespace minlm {
             return down.forward(backend, h);
         }
     };
-    struct VisionLayer {
-        VisionLayerNorm first, second;
-        VisionAttention attention;
-        VisionMLP mlp;
-        VisionLayer(ModelWeights &file, const std::string &p, size_t width, size_t inner)
-            : first(file, p + "layer_norm1", width), second(file, p + "layer_norm2", width),
-              attention(file, p + "self_attn.", width), mlp(file, p + "mlp.", width, inner, width, "fc1", "fc2") {}
-
-        void forward(Backend &backend, Floats &x, size_t heads, float epsilon) const {
-            auto normalized = x;
-            first.forward(normalized, epsilon);
-            auto attn = attention.forward(backend, normalized, heads, x.size() / first.weight.rows);
-            backend.add(x, attn);
-            normalized = x;
-            second.forward(normalized, epsilon);
-            backend.add(x, mlp.forward(backend, normalized, true));
-        }
-    };
-    class MiniCPMVisionEncoder {
-        static constexpr auto tower = "model.vision_tower.";
-        static constexpr auto merger = "model.vision_tower.vit_merger.";
-        static constexpr auto projector = "model.merger.mlp.0.";
-        size_t width_, inner_, heads_, patch_, side_, insert_;
-        float epsilon_;
-        VisionLinear patch_embedding_;
-        Weight positions_;
-        VisionLayerNorm post_, window_norm_, merge_norm_, projector_norm_;
-        VisionAttention window_attention_;
-        VisionMLP window_mlp_, projector_mlp_;
-        std::vector<VisionLayer> layers_;
-
-        static Floats group_patches(const Floats &x, size_t height, size_t width, size_t channels) {
-            Floats grouped(x.size());
-            for (size_t row = 0; row < height; ++row)
-                for (size_t col = 0; col < width; ++col) {
-                    size_t group = (row / 2) * (width / 2) + col / 2;
-                    size_t index = 4 * group + 2 * (row % 2) + col % 2;
-                    std::copy_n(x.data() + (row * width + col) * channels, channels, grouped.data() + index * channels);
+    class QwenVisionEncoder {
+        Floats attention(Backend &backend, const Floats &qkv, size_t n) const {
+            size_t dim = width_ / heads_, stride = 3 * width_;
+            float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+            Floats mixed(n * width_);
+            backend.parallel_ranges(n * heads_, [&](size_t begin, size_t end) {
+                Floats score(n);
+                for (size_t task = begin; task < end; ++task) {
+                    size_t token = task / heads_, head = task % heads_;
+                    size_t start = head * dim;
+                    auto output = mixed.data() + token * width_ + head * dim;
+                    const float *query = qkv.data() + token * stride + head * dim;
+                    float maximum = -std::numeric_limits<float>::infinity();
+                    for (size_t j = 0; j < n; ++j) {
+                        const float *key = qkv.data() + width_ + start + j * stride;
+                        score[j] = std::inner_product(query, query + dim, key, 0.0f) * scale;
+                        maximum = std::max(maximum, score[j]);
+                    }
+                    float sum = 0;
+                    for (float &s : score) sum += (s = std::exp(s - maximum));
+                    for (size_t j = 0; j < n; ++j) {
+                        float probability = score[j] / sum;
+                        const float *value = qkv.data() + 2 * width_ + start + j * stride;
+                        for (size_t d = 0; d < dim; ++d) output[d] += probability * value[d];
+                    }
                 }
-            return grouped;
+            });
+            return mixed;
         }
+        struct Block {
+            VisionLayerNorm first, second;
+            VisionLinear qkv, proj;
+            VisionMLP mlp;
+            Block(ModelWeights &file, const std::string &p, size_t width, size_t inner)
+                : first(file, p + "norm1", width), second(file, p + "norm2", width),
+                  qkv(file, p + "attn.qkv", width, 3 * width), proj(file, p + "attn.proj", width, width),
+                  mlp(file, p + "mlp.", width, inner, width) {}
+        };
+        static constexpr size_t patch = 16, step = 2 * patch, pixels = patch * patch;
+        size_t width_, heads_, side_;
+        VisionLinear embed_;
+        Weight positions_;
+        std::vector<Block> blocks_;
+        VisionLayerNorm norm_;
+        VisionMLP merger_;
 
     public:
-        MiniCPMVisionEncoder(ModelWeights &file, const Json &root)
-            : MiniCPMVisionEncoder(file, root.at("vision_config"), root.at("text_config").at("hidden_size").integer(),
-                                   root.at("insert_layer_id").integer()) {
-            check(root.at("downsample_mode").string() == "16x", "Expected 16x MiniCPM-V downsampling");
+        QwenVisionEncoder(ModelWeights &file, const Json &c, size_t hidden)
+            : width_(c.at("hidden_size").integer()), heads_(c.at("num_heads").integer()),
+              side_(static_cast<size_t>(std::sqrt(c.at("num_position_embeddings").integer()))),
+              embed_(file, "model.visual.patch_embed.proj", 6 * pixels, width_, patch),
+              positions_(file.load_weight("model.visual.pos_embed.weight", side_ * side_, width_)),
+              norm_(file, "model.visual.merger.norm", width_),
+              merger_(file, "model.visual.merger.", 4 * width_, 4 * width_, hidden) {
+            check(heads_ && width_ && width_ % (4 * heads_) == 0 && side_ && c.at("patch_size").integer() == patch &&
+                  c.at("spatial_merge_size").integer() == 2 && c.at("temporal_patch_size").integer() == 2 &&
+                  c.at("out_hidden_size").integer() == hidden && c.at("deepstack_visual_indexes").array().empty(),
+                  "Unsupported Qwen3.5 vision config");
+            for (size_t i = 0; i < c.at("depth").integer(); ++i)
+                blocks_.emplace_back(file, "model.visual.blocks." + std::to_string(i) + ".", width_, c.at("intermediate_size").integer());
         }
 
-        MiniCPMVisionEncoder(ModelWeights &file, const Json &c, size_t text_width, size_t insert)
-            : width_(c.at("hidden_size").integer()), inner_(c.at("intermediate_size").integer()),
-              heads_(c.at("num_attention_heads").integer()), patch_(c.at("patch_size").integer()),
-              side_(c.at("image_size").integer() / std::max(size_t{1}, patch_)), insert_(insert),
-              epsilon_(c.at("layer_norm_eps").real()),
-              patch_embedding_(file, std::string(tower) + "embeddings.patch_embedding", 3 * patch_ * patch_, width_, patch_),
-              positions_(file.load_weight(std::string(tower) + "embeddings.position_embedding.weight", side_ * side_, width_)),
-              post_(file, std::string(tower) + "post_layernorm", width_),
-              window_norm_(file, std::string(merger) + "layer_norm1", width_),
-              merge_norm_(file, std::string(merger) + "pre_norm", 4 * width_),
-              projector_norm_(file, std::string(projector) + "pre_norm", 4 * width_),
-              window_attention_(file, std::string(merger) + "self_attn.", width_),
-              window_mlp_(file, merger, 4 * width_, 4 * inner_, width_, "linear_1", "linear_2"),
-              projector_mlp_(file, projector, 4 * width_, 4 * width_, text_width, "linear_1", "linear_2") {
-            size_t count = c.at("num_hidden_layers").integer();
-            check(heads_ && width_ && width_ % heads_ == 0 && patch_ && side_ && insert_ < count &&
-                      c.at("num_channels").integer() == 3 && c.at("hidden_act").string() == "gelu_pytorch_tanh",
-                  "Unsupported MiniCPM-V vision config");
-            for (size_t i = 0; i < count; ++i)
-                layers_.emplace_back(file, std::string(tower) + "encoder.layers." + std::to_string(i) + ".", width_, inner_);
-        }
-
-        ImageFeatures encode_crop(Backend &backend, const RgbImage &image) const {
-            size_t h = image.height / patch_, w = image.width / patch_;
-            size_t area = patch_ * patch_;
-            Floats patches(h * w * 3 * area);
-            for (size_t r = 0; r < h * patch_; ++r)
-                for (size_t c = 0; c < w * patch_; ++c) {
-                    size_t base = ((r / patch_) * w + c / patch_) * 3 * area + r % patch_ * patch_ + c % patch_;
-                    for (size_t channel = 0; channel < 3; ++channel)
-                        patches[base + channel * area] =
-                            image.pixels[(r * image.width + c) * 3 + channel] / 127.5f - 1.0f;
-                }
-            auto x = patch_embedding_.forward(backend, patches);
-            for (size_t row = 0; row < h; ++row)
-                for (size_t col = 0; col < w; ++col) {
-                    size_t source = ((row * side_ / h) * side_ + col * side_ / w) * width_;
-                    size_t target = (row * w + col) * width_;
-                    for (size_t d = 0; d < width_; ++d) x[target + d] += positions_.at(source + d);
-                }
-            for (size_t i = 0; i < layers_.size(); ++i) {
-                layers_[i].forward(backend, x, heads_, epsilon_);
-                if (i == insert_) {
-                    auto windows = group_patches(x, h, w, width_);
-                    auto normalized = windows;
-                    window_norm_.forward(normalized, epsilon_);
-                    backend.add(windows, window_attention_.forward(backend, normalized, heads_, 4));
-                    normalized = windows;
-                    merge_norm_.forward(normalized, epsilon_);
-                    x = window_mlp_.forward(backend, normalized, true);
-                    for (size_t j = 0; j < x.size(); ++j) {
-                        size_t base = j / width_ * 4 * width_ + j % width_;
-                        x[j] += 0.25f * (windows[base] + windows[base + width_] +
-                                        windows[base + 2 * width_] + windows[base + 3 * width_]);
-                    }
-                    h /= 2;
-                    w /= 2;
-                }
+        EncodedImage encode(Backend &backend, RgbImage image) const {
+            // Align to merged patches and bound full attention on CPU.
+            size_t h = std::max(size_t{1}, round_ratio(image.height, step));
+            size_t w = std::max(size_t{1}, round_ratio(image.width, step));
+            if (h * w < 64 || h * w > 512) {
+                bool upscale = h * w < 64;
+                double scale = std::sqrt((upscale ? 64.0 : 512.0) / (image.height * image.width));
+                auto fit = [&](size_t length) {
+                    double x = length * scale;
+                    return std::max(size_t{1}, static_cast<size_t>(upscale ? std::ceil(x) : std::floor(x)));
+                };
+                h = fit(image.height);
+                w = fit(image.width);
             }
-            post_.forward(x, epsilon_);
-            auto grouped = group_patches(x, h, w, width_);
-            projector_norm_.forward(grouped, 1e-6f);
-            return {h / 2, w / 2, projector_mlp_.forward(backend, grouped, false)};
-        }
-        EncodedImage encode(Backend &backend, RgbImage image, size_t max_slices) const {
-            constexpr size_t target = 448;
-            double aspect = static_cast<double>(image.width) / image.height;
-            size_t area = image.width * image.height, target_area = target * target;
-            size_t requested = std::min((area + target_area - 1) / target_area, max_slices);
-            EncodedImage result;
-            if (requested > 1) {
-                double best = std::numeric_limits<double>::infinity();
-                for (size_t n = std::max(size_t{2}, requested - 1); n <= std::min(max_slices, requested + 1); ++n)
-                    for (size_t rows = 1; rows <= n; ++rows) {
-                        if (n % rows) continue;
-                        size_t cols = n / rows;
-                        double error = std::abs(std::log(aspect) - std::log(static_cast<double>(cols) / rows));
-                        if (error < best || (error == best && rows > result.rows)) {
-                            best = error;
-                            result.rows = rows;
-                            result.columns = cols;
-                        }
-                    }
-            }
-            auto aligned = [&](size_t w, size_t h, bool upscale) {
-                if (w * h > target_area || upscale) {
-                    double ratio = static_cast<double>(w) / h;
-                    h = static_cast<size_t>(target / std::sqrt(ratio));
-                    w = static_cast<size_t>(h * ratio);
-                }
-                size_t step = 4 * patch_;
-                w = step * std::max(size_t{1}, round_ratio(w, step));
-                h = step * std::max(size_t{1}, round_ratio(h, step));
-                check((h / patch_) * (w / patch_) <= 2048, "Image aspect ratio exceeds the CPU vision patch budget");
-                return std::pair{w, h};
+            check(h * w <= 512, "Image aspect ratio exceeds the CPU vision patch budget");
+            image = resize_bicubic(std::move(image), w * step, h * step);
+            size_t n = 4 * h * w, half = width_ / heads_ / 2;
+            Floats patches(n * 6 * pixels), sin(n * half), cos(n * half);
+            // Adjacent rows of the projection form a 2x2 merge group. A still image repeats both frames.
+            auto location = [w](size_t i) {
+                return std::pair{2 * (i / 4 / w) + i / 2 % 2, 2 * (i / 4 % w) + i % 2};
             };
-            auto [w, h] = aligned(image.width, image.height, result.rows == 0);
-            if (!result.rows) {
-                result.crops.push_back(encode_crop(backend, resize_bicubic(std::move(image), w, h)));
-                return result;
-            }
-            auto [tile_w, tile_h] = aligned(std::max(size_t{1}, round_ratio(image.width, result.columns)),
-                                            std::max(size_t{1}, round_ratio(image.height, result.rows)), true);
-            result.crops.push_back(encode_crop(backend, resize_bicubic(image, w, h)));
-            auto refined = resize_bicubic(std::move(image), tile_w * result.columns, tile_h * result.rows);
-            RgbImage tile{tile_w, tile_h, std::vector<uint8_t>(tile_w * tile_h * 3)};
-            for (size_t row = 0; row < result.rows; ++row)
-                for (size_t col = 0; col < result.columns; ++col) {
-                    for (size_t y = 0; y < tile_h; ++y) {
-                        size_t from = ((row * tile_h + y) * refined.width + col * tile_w) * 3;
-                        std::copy_n(refined.pixels.data() + from, tile_w * 3, tile.pixels.data() + y * tile_w * 3);
+            for (size_t i = 0; i < n; ++i) {
+                auto [r, c] = location(i);
+                for (size_t j = 0; j < pixels; ++j) {
+                    size_t pixel = (r * patch + j / patch) * image.width + c * patch + j % patch;
+                    for (size_t ch = 0; ch < 3; ++ch) {
+                        size_t index = (6 * i + 2 * ch) * pixels + j;
+                        patches[index] = patches[index + pixels] = image.pixels[3 * pixel + ch] / 127.5f - 1;
                     }
-                    result.crops.push_back(encode_crop(backend, tile));
                 }
-            return result;
+                for (size_t j = 0; j < half; ++j) {
+                    float angle = (j < half / 2 ? r : c) * std::pow(10000.f, -float(j % (half / 2)) / (half / 2));
+                    sin[i * half + j] = std::sin(angle);
+                    cos[i * half + j] = std::cos(angle);
+                }
+            }
+            auto x = embed_.forward(backend, patches);
+            for (size_t i = 0; i < n; ++i) {
+                auto [r, c] = location(i);
+                float y = float(r * (side_ - 1)) / (2 * h - 1), u = float(c * (side_ - 1)) / (2 * w - 1);
+                size_t top = static_cast<size_t>(y), left = static_cast<size_t>(u);
+                for (size_t j = 0; j < width_; ++j) {
+                    auto line = [&](size_t row) {
+                        size_t base = row * side_;
+                        return std::lerp(positions_.at((base + left) * width_ + j),
+                                         positions_.at((base + std::min(left + 1, side_ - 1)) * width_ + j), u - left);
+                    };
+                    x[i * width_ + j] += std::lerp(line(top), line(std::min(top + 1, side_ - 1)), y - top);
+                }
+            }
+            for (const auto &block : blocks_) {
+                auto normalized = x;
+                block.first.forward(normalized, 1e-6f);
+                auto qkv = block.qkv.forward(backend, normalized);
+                for (size_t i = 0; i < n; ++i)
+                    backend.apply_rotary_emb(std::span(qkv).subspan(i * 3 * width_, 2 * width_),
+                                             std::span(sin).subspan(i * half, half), std::span(cos).subspan(i * half, half));
+                backend.add(x, block.proj.forward(backend, attention(backend, qkv, n)));
+                normalized = x;
+                block.second.forward(normalized, 1e-6f);
+                backend.add(x, block.mlp.forward(backend, normalized, true));
+            }
+            norm_.forward(x, 1e-6f);
+            return {h, w, merger_.forward(backend, x, false)};
         }
     };
     class HybridText final : public Decoder {
@@ -2224,56 +2283,69 @@ namespace minlm {
         Weight embeddings_, norm_, head_;
         std::vector<TextLayer> layers_;
         Floats x_, normalized_, projected_, gate_, up_, logits_, decoded_, frequencies_, sin_, cos_, scores_;
+        AttentionWorkspace attention_work_;
         std::vector<size_t> rotary_axes_;
         fs::path directory_;
-        std::optional<MiniCPMVisionEncoder> vision_encoder_;
-        size_t image_encodes_ = 0, image_crops_ = 0, image_tokens_ = 0;
+        std::optional<QwenVisionEncoder> qwen_vision_;
+        size_t image_encodes_ = 0, image_tokens_ = 0;
 
-        void forward_token(BlockTable &state, size_t position, int token, bool need_logits) {
+        void prepare_token(BlockTable &state, size_t position, int token, size_t t) {
             const auto &c = config_;
             check(token >= 0 && static_cast<size_t>(token) < c.vocab, "Token ID out of range");
             std::array<size_t, 3> coords{position, position, position};
             bool visual_embedding = false;
-            if (const auto &image = state.vision; image && position >= image->marker) {
-                size_t origin = image->marker, offset = position - origin;
-                const auto &canvas = *image->canvas;
-                if (offset == 0) {
-                    size_t halo = origin ? origin - 1 : 0;
-                    coords = {origin, halo, halo};
-                } else if (offset < canvas.positions.size()) {
-                    const auto &entry = canvas.positions[offset];
-                    coords = {origin, origin + entry.row, origin + entry.column};
-                    if (entry.has_embedding()) {
-                        const auto &crop = canvas.image->crops[entry.crop];
-                        std::copy_n(crop.embeddings.data() + entry.patch * c.hidden, c.hidden, x_.data());
-                        visual_embedding = true;
-                    }
+            if (const auto &input = state.vision; input && position >= input->marker) {
+                size_t origin = input->marker, offset = position - origin;
+                const auto &image = *input->image;
+                if (offset < image.tokens()) {
+                    coords = {origin, origin + offset / image.width, origin + offset % image.width};
+                    std::copy_n(image.embeddings.data() + offset * c.hidden, c.hidden, x_.data() + t * c.hidden);
+                    visual_embedding = true;
                 } else {
-                    coords.fill(origin + std::max(canvas.height, canvas.width) + 1 + offset - canvas.positions.size());
+                    coords.fill(position - image.tokens() + std::max(image.height, image.width));
                 }
             }
-            if (!visual_embedding) backend_->embedding(embeddings_, token, x_);
+            if (!visual_embedding) backend_->embedding(embeddings_, token, std::span(x_).subspan(t * c.hidden, c.hidden));
             for (size_t i = 0; i < frequencies_.size(); ++i) {
                 float angle = frequencies_[i] * static_cast<float>(coords[rotary_axes_[i]]);
-                sin_[i] = std::sin(angle);
-                cos_[i] = std::cos(angle);
+                sin_[t * frequencies_.size() + i] = std::sin(angle);
+                cos_[t * frequencies_.size() + i] = std::cos(angle);
             }
+        }
+        void forward_tokens(BlockTable &state, std::span<const int> tokens, bool need_logits) {
+            const auto &c = config_;
+            size_t count = tokens.size(), position = state.position();
+            x_.resize(count * c.hidden);
+            normalized_.resize(x_.size());
+            projected_.resize(x_.size());
+            sin_.resize(count * frequencies_.size());
+            cos_.resize(sin_.size());
+            for (size_t t = 0; t < count; ++t) prepare_token(state, position + t, tokens[t], t);
+            auto normalize = [&](const Weight &weight) {
+                for (size_t offset = 0; offset < x_.size(); offset += c.hidden)
+                    backend_->rms_forward(std::span(x_).subspan(offset, c.hidden), weight, c.epsilon,
+                                          std::span(normalized_).subspan(offset, c.hidden));
+            };
             size_t kv_layer = 0;
             for (size_t i = 0; i < layers_.size(); ++i) {
                 const auto &layer = layers_[i];
-                backend_->rms_forward(x_, layer.input_norm, c.epsilon, normalized_);
+                normalize(layer.input_norm);
                 if (const auto *delta = std::get_if<DeltaAttention>(&layer.attention))
-                    delta->forward(*backend_, c, state, i, normalized_, projected_);
+                    delta->forward(*backend_, c, state, i, normalized_, projected_, attention_work_);
                 else
-                    std::get<GatedAttention>(layer.attention).forward(*backend_, c, state, kv_layer++, position, normalized_, projected_, sin_, cos_, scores_);
+                    std::get<GatedAttention>(layer.attention).forward(*backend_, c, state, kv_layer++, position, normalized_, projected_, sin_, cos_, scores_, attention_work_);
                 backend_->add(x_, projected_);
-                backend_->rms_forward(x_, layer.post_norm, c.epsilon, normalized_);
-                layer.mlp.forward(*backend_, normalized_, projected_, gate_, up_);
+                normalize(layer.post_norm);
+                if (count == 1) {
+                    gate_.resize(c.intermediate);
+                    layer.mlp.forward(*backend_, normalized_, projected_, gate_, up_);
+                } else layer.mlp.forward_batch(*backend_, normalized_, projected_, gate_);
                 backend_->add(x_, projected_);
             }
             if (need_logits) {
-                backend_->rms_forward(x_, norm_, c.epsilon, normalized_);
-                backend_->linear(c.tied ? embeddings_ : head_, normalized_, logits_);
+                auto last = std::span(normalized_).first(c.hidden);
+                backend_->rms_forward(std::span(x_).last(c.hidden), norm_, c.epsilon, last);
+                backend_->linear(c.tied ? embeddings_ : head_, last, logits_);
             }
         }
 
@@ -2286,8 +2358,8 @@ namespace minlm {
               sin_(frequencies_.size()), cos_(sin_.size()),
               scores_(context * std::min(size_t{2}, config.heads / config.kv_heads)), directory_(directory) {
             rotary_axes_.resize(frequencies_.size());
-            const auto &rope = config.vision->at("text_config").at("rope_parameters");
-            if (const auto *sections = rope.find("mrope_section")) {
+            if (const auto *sections = config.vision ?
+                    config.vision->at("text_config").at("rope_parameters").find("mrope_section") : nullptr) {
                 const auto &axes = sections->array();
                 check(axes.size() == 3, "Invalid M-RoPE sections");
                 for (size_t axis : {1u, 2u})
@@ -2295,6 +2367,8 @@ namespace minlm {
                         rotary_axes_[i] = axis;
             }
             ModelWeights file(directory);
+            if (config.vision && !file.contains("model.visual.patch_embed.proj.weight"))
+                config_.vision.reset();
             embeddings_ = file.load_weight("model.language_model.embed_tokens.weight", config.vocab, config.hidden);
             norm_ = load_offset_norm(file, "model.language_model.norm.weight", config.hidden);
             if (!config.tied) head_ = file.load_weight("lm_head.weight", config.vocab, config.hidden);
@@ -2307,30 +2381,29 @@ namespace minlm {
         }
 
         bool supports_session_cache() const override { return true; }
-        bool supports_vision() const override { return true; }
+        bool supports_vision() const override { return config_.vision != nullptr; }
         void load_vision_encoder() override {
-            if (!vision_encoder_) {
+            if (supports_vision() && !qwen_vision_) {
                 ModelWeights weights(directory_);
-                vision_encoder_.emplace(weights, *config_.vision);
+                qwen_vision_.emplace(weights, config_.vision->at("vision_config"), config_.hidden);
             }
         }
 
-        std::shared_ptr<const EncodedImage> encode_image(RgbImage &&image, size_t max_slices) override {
+        std::shared_ptr<const EncodedImage> encode_image(RgbImage &&image) override {
+            check(supports_vision(), "Missing vision weights. Re-quantize the original multimodal checkpoint.");
             load_vision_encoder();
-            auto result = std::make_shared<const EncodedImage>(vision_encoder_->encode(*backend_, std::move(image), max_slices));
-            image_crops_ += result->crops.size();
-            for (const auto &crop : result->crops) image_tokens_ += crop.height * crop.width;
+            auto result = std::make_shared<const EncodedImage>(qwen_vision_->encode(*backend_, std::move(image)));
+            image_tokens_ += result->tokens();
             ++image_encodes_;
             return result;
         }
         void print_image_stats(std::ostream &out) const override {
-            out << " image_encodes=" << image_encodes_ << " image_crops=" << image_crops_
-                << " image_tokens=" << image_tokens_;
+            if (!supports_vision()) return;
+            out << " image_encodes=" << image_encodes_ << " image_tokens=" << image_tokens_;
         }
 
         std::span<const float> forward_prefill(BlockTable &state, std::span<const int> tokens, bool need_logits) override {
-            for (size_t i = 0; i < tokens.size(); ++i)
-                forward_token(state, state.position() + i, tokens[i], need_logits && i + 1 == tokens.size());
+            if (!tokens.empty()) forward_tokens(state, tokens, need_logits);
             return need_logits ? std::span<const float>(logits_) : std::span<const float>{};
         }
         std::span<const float> forward_decode(std::span<BlockTable *const> states, std::span<const int> tokens) override {
@@ -2419,10 +2492,10 @@ namespace minlm {
         bool thinking_;
         Tokens qwen_message(std::string_view header, std::string_view body, bool allow_tools = false) const {
             std::string content(header);
-            if (architecture_ == Architecture::minicpmv) body = trim_ascii_space(body);
+            if (architecture_ == Architecture::qwen35) body = trim_ascii_space(body);
             content.append(body);
             Tokens result{qwen_start_};
-            append_tokens(result, tokenizer_.encode(content, architecture_ == Architecture::minicpmv && header.starts_with("assistant\n<think>"), allow_tools));
+            append_tokens(result, tokenizer_.encode(content, false, allow_tools));
             return end_message(std::move(result));
         }
         Tokens end_message(Tokens tokens) const {
@@ -2482,6 +2555,8 @@ namespace minlm {
             constexpr auto marker = "<tool_def_sep>"sv;
             std::string text = *instruction;
             auto pos = text.find(marker);
+            if (pos == std::string::npos && architecture_ == Architecture::qwen35)
+                return qwen_message("system\n", tools + "\n\n" + std::string(trim_ascii_space(text)), true);
             if (pos == std::string::npos) text.append("\n\n").append(tools);
             while (pos != std::string::npos) {
                 text.replace(pos, marker.size(), tools);
@@ -2493,60 +2568,26 @@ namespace minlm {
         Tokens tool_results(std::string_view text) const { return qwen_message("user", text, true); }
         Tokens tool_assistant(std::string_view text) const { return qwen_message("assistant\n", text, true); }
         bool supports_thinking() const { return architecture_ != Architecture::olmoe; }
-        bool prefills_think() const { return architecture_ == Architecture::minicpm5 || architecture_ == Architecture::minicpmv; }
+        bool prefills_think() const { return supports_thinking() && architecture_ != Architecture::qwen3; }
         const Tokens &assistant_start(std::optional<bool> thinking = {}) const {
             return thinking.value_or(thinking_) ? thinking_assistant_ : qwen_assistant_;
         }
         bool thinking() const { return thinking_; }
         Tokens assistant_message(std::string_view answer) const {
-            return qwen_message(architecture_ == Architecture::minicpmv ? "assistant\n<think>\n\n</think>\n\n" : "assistant\n", answer);
+            return qwen_message("assistant\n", answer);
         }
-        Tokens image_message(std::string_view user, ImageCanvas &canvas, size_t &marker) const {
+        Tokens image_message(std::string_view user, size_t visual_tokens, size_t &marker) const {
             Tokens tokens{qwen_start_};
-            append_tokens(tokens, tokenizer_.encode("user\n<image_id>0</image_id>", true));
-            marker = tokens.size();
             auto special = [&](const std::string &key) {
                 auto id = vision_->at(key).integer();
                 check(id < tokenizer_.known().size() && tokenizer_.known()[id], "Invalid image token ID");
                 return static_cast<int>(id);
             };
-            const auto &image = *canvas.image;
-            const auto &thumb = image.crops.front();
-            size_t tile_h = image.rows ? image.crops[1].height : 0;
-            size_t tile_w = image.rows ? image.crops[1].width : 0;
-            canvas.height = image.rows ? image.rows * tile_h : thumb.height;
-            canvas.width = image.columns ? image.columns * tile_w : thumb.width;
-            constexpr size_t no_crop = std::numeric_limits<size_t>::max();
-            auto marker_token = [&](int id, size_t row, size_t col) {
-                tokens.push_back(id);
-                canvas.positions.push_back({row, col, no_crop, 0});
-            };
-            auto visual_token = special("image_token_id");
-            auto emit_crop = [&](size_t index, size_t top, size_t left, size_t height, size_t width) {
-                const auto &crop = image.crops[index];
-                for (size_t row = 0; row < crop.height; ++row)
-                    for (size_t col = 0; col < crop.width; ++col) {
-                        tokens.push_back(visual_token);
-                        canvas.positions.push_back({
-                            top + round_ratio(row * (height - 1), std::max(size_t{1}, crop.height - 1)),
-                            left + round_ratio(col * (width - 1), std::max(size_t{1}, crop.width - 1)),
-                            index, row * crop.width + col});
-                    }
-            };
-            marker_token(special("image_start_id"), 0, 0);
-            emit_crop(0, 0, 0, canvas.height, canvas.width);
-            marker_token(special("image_end_id"), canvas.height, canvas.width);
-            for (size_t row = 0; row < image.rows; ++row) {
-                for (size_t col = 0; col < image.columns; ++col) {
-                    size_t top = row * tile_h, left = col * tile_w;
-                    marker_token(special("slice_start_id"), top, left);
-                    emit_crop(1 + row * image.columns + col, top, left, tile_h, tile_w);
-                    marker_token(special("slice_end_id"), top + tile_h - 1, left + tile_w - 1);
-                }
-                if (row + 1 < image.rows)
-                    for (int token : newline_) marker_token(token, (row + 1) * tile_h - 1, canvas.width);
-            }
-            for (int token : newline_) marker_token(token, 0, 0);
+            append_tokens(tokens, tokenizer_.encode("user\n"));
+            tokens.push_back(special("vision_start_token_id"));
+            marker = tokens.size();
+            tokens.insert(tokens.end(), visual_tokens, special("image_token_id"));
+            tokens.push_back(special("vision_end_token_id"));
             append_tokens(tokens, tokenizer_.encode(trim_ascii_space(user)));
             return end_message(std::move(tokens));
         }
@@ -2577,10 +2618,14 @@ namespace minlm {
             table.reset();
         }
     };
+    using Clock = std::chrono::steady_clock;
     struct Sequence {
+        Clock::time_point received{}, started{}, first_token{}, last_token{};
+        size_t cached_tokens = 0, prefill_tokens = 0;
         BlockTable block_table;
         Tokens tokens;
         size_t prompt_size, remaining, completion_tokens = 0;
+        size_t cache_end = prompt_size;
         std::mt19937 random;
         std::weak_ptr<SessionPrefix> session_prefix;
         std::optional<BlockTable::RecurrentState> prompt_state;
@@ -2593,7 +2638,7 @@ namespace minlm {
             : block_table(pool), tokens(std::move(prompt)), prompt_size(tokens.size()), remaining(limit), random(std::move(rng)), reason(limit_reason) {}
         void commit_tokens(size_t count) {
             for (size_t i = 0; i < count; ++i) block_table.commit_token(tokens);
-            if (block_table.position() == prompt_size && !session_prefix.expired())
+            if (block_table.position() == cache_end && !session_prefix.expired())
                 prompt_state = block_table.recurrent();
         }
         std::string_view final_answer() const {
@@ -2649,6 +2694,7 @@ namespace minlm {
             if (prefix->tokens.size() < request.tokens.size() &&
                 std::equal(prefix->tokens.begin(), prefix->tokens.end(), request.tokens.begin())) {
                 request.block_table.swap_state(*prefix->table);
+                request.cached_tokens = request.block_table.position();
                 stats_.session_reused += request.block_table.position();
                 stats_.reused += request.block_table.position();
             }
@@ -2684,8 +2730,8 @@ namespace minlm {
         void finish(Sequence &request) {
             auto prefix = request.session_prefix.lock();
             if (prefix && request.prompt_state) {
-                request.block_table.keep_prefix(request.prompt_size, std::move(*request.prompt_state));
-                prefix->tokens.assign(request.tokens.begin(), request.tokens.begin() + request.prompt_size);
+                request.block_table.keep_prefix(request.cache_end, std::move(*request.prompt_state));
+                prefix->tokens.assign(request.tokens.begin(), request.tokens.begin() + request.cache_end);
                 prefix->table = std::make_unique<BlockTable>(pool_);
                 prefix->table->swap_state(request.block_table);
                 std::erase_if(idle_prefixes_, [&](const auto &entry) {
@@ -2746,7 +2792,10 @@ namespace minlm {
                 size_t allowance = remaining / slots--;
                 bool suspended = false;
                 while (allowance > 0) {
-                    stats_.reused += request.block_table.reuse_cached_blocks(request.tokens);
+                    auto reused = request.block_table.reuse_cached_blocks(request.tokens);
+                    stats_.reused += reused;
+                    if (reused && !request.completion_tokens)
+                        request.cached_tokens = std::min(request.prompt_size, request.cached_tokens + reused);
                     while (!request.block_table.try_append_block()) {
                         if (evict_idle_prefix()) continue;
                         auto victim = std::prev(active_.end());
@@ -2758,8 +2807,8 @@ namespace minlm {
                     if (suspended) break;
                     size_t position = request.block_table.position();
                     size_t end_position = request.tokens.size();
-                    if (position < request.prompt_size && !request.session_prefix.expired())
-                        end_position = request.prompt_size;
+                    if (position < request.cache_end && !request.session_prefix.expired())
+                        end_position = request.cache_end;
                     size_t count = request.block_table.reserve_tokens(
                         std::min({allowance, max_microbatch, end_position - position}));
                     allowance -= count;
@@ -2828,6 +2877,10 @@ namespace minlm {
                 request.reason = FinishReason::eos;
                 finish(request);
             } else {
+                if (request.received != Clock::time_point{}) {
+                    request.last_token = Clock::now();
+                    if (!request.completion_tokens) request.first_token = request.last_token;
+                }
                 ++request.completion_tokens;
                 auto &piece = request.decode_tools ? tokenizer_.decode_tool(token) : tokenizer_.decode(token);
                 if (request.prefilled_think && request.completion_tokens == 1) request.emit("<think>\n");
@@ -2853,6 +2906,10 @@ namespace minlm {
         bool step() {
             return scheduler_.schedule(
                 [&](Sequence &request, size_t count) {
+                    if (!request.completion_tokens && request.received != Clock::time_point{}) {
+                        if (!request.prefill_tokens) request.started = Clock::now();
+                        request.prefill_tokens += count;
+                    }
                     auto token = runner_.run_prefill(request, count);
                     if (token) postprocess(request, *token);
                     return token.has_value();
@@ -2904,12 +2961,11 @@ namespace minlm {
                              std::span<const int> system = {}, std::optional<bool> thinking = {}) {
             check(history_.empty() && !image_, "An image must start a new session. Reset this session first.");
             size_t marker = 0;
-            auto canvas = std::make_shared<ImageCanvas>(ImageCanvas{0, 0, std::move(features), {}});
-            auto message = template_.image_message(user, *canvas, marker);
+            auto message = template_.image_message(user, features->tokens(), marker);
             marker += template_.start_tokens().size() + system.size();
             auto request = submit_turn(template_.assistant_start(thinking), max_tokens, std::move(stream), system, message);
             if (!request) return {};
-            BlockTable::VisionInput vision{marker, std::move(canvas)};
+            BlockTable::VisionInput vision{marker, std::move(features)};
             request->block_table.vision = vision;
             image_.emplace(ImageContext{std::move(message), std::move(vision)});
             return request;
@@ -3007,7 +3063,7 @@ namespace minlm {
         fs::path model;
         size_t threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
         size_t context = 2048, max_tokens = 256;
-        size_t kv_mib = 0, batch_size = 0, batch_tokens = 32, max_slices = 9;
+        size_t kv_mib = 0, batch_size = 0, batch_tokens = 32;
         std::string batch_file, image_file;
         std::optional<std::string> prompt;
         bool stats = false, stdio = false, session_cache = true, warmup = true, thinking = false;
@@ -3043,7 +3099,6 @@ namespace minlm {
             {"--kv-mib", &Options::kv_mib, 1, 65'536},
             {"--batch-size", &Options::batch_size, 1, 256},
             {"--batch-tokens", &Options::batch_tokens, 1, 1'000'000},
-            {"--max-slices", &Options::max_slices, 0, 9},
         };
         for (int i = 2; i < argc; ++i) {
             std::string_view name = argv[i];
@@ -3098,8 +3153,7 @@ namespace minlm {
         return result;
     }
 
-    void generate_batch(std::istream &input, std::ostream &output, LLMEngine &engine,
-                        const ChatTemplate &chat_template, const Options &opts) {
+    void generate_batch(std::istream &input, std::ostream &output, LLMEngine &engine, const ChatTemplate &chat_template, const Options &opts) {
         std::vector<Tokens> prompts;
         size_t line = 0;
         for (std::string text; std::getline(input, text);) {
@@ -3190,7 +3244,7 @@ namespace minlm {
                    c == '_' || c == '-';
         });
     }
-    namespace minicpm {
+    namespace xml_tools {
 
     constexpr auto call_marker = "<function"sv;
 
@@ -3199,9 +3253,16 @@ namespace minlm {
                text == "<tool_response>" || text == "</tool_response>" || text == "<tools>" || text == "</tools>";
     }
 
+    constexpr auto qwen_marker = "<tool_call>"sv;
+    bool qwen_special(std::string_view text) {
+        return text == qwen_marker || text == "</tool_call>" || text == "<tool_response>" || text == "</tool_response>";
+    }
+
+    template <bool Qwen>
     ToolDefinitions describe(const Json &definitions) {
         ToolDefinitions result;
-        std::string system = "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+        std::string system = Qwen ? "# Tools\n\nYou have access to the following functions:\n\n<tools>" :
+            "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
         auto &tools = definitions.array();
         check(!tools.empty() && tools.size() <= 64, "tools must contain 1 to 64 function definitions");
         for (const auto &tool : tools) {
@@ -3228,7 +3289,12 @@ namespace minlm {
                 if (c == '<') system += "\\u003c";
                 else system += c;
         }
-        system += "\n</tools>\n\nTool usage guidelines:\n"
+        if constexpr (Qwen)
+            system += "\n</tools>\n\nFor each function call use this format with no suffix:\n"
+                      "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_name>\n"
+                      "value\n</parameter>\n</function>\n</tool_call>\n\nInclude all required parameters. "
+                      "Use raw text for strings and JSON for other values. If no tool is needed, answer normally.";
+        else system += "\n</tools>\n\nTool usage guidelines:\n"
                   "- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n"
                   "- When calling a function, return an XML object within <function ... </function> using:\n"
                   "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n"
@@ -3266,18 +3332,27 @@ namespace minlm {
         return value;
     }
 
+    template <bool Qwen>
     std::vector<ToolCall> parse(std::string_view text, const ToolDefinitions &tools) {
         std::vector<ToolCall> calls;
-        auto start = text.find(call_marker);
+        auto start = text.find(Qwen ? qwen_marker : call_marker);
         if (start == std::string_view::npos) return calls;
         text.remove_prefix(start);
         auto expect = [&](std::string_view prefix) {
-            check(text.starts_with(prefix), "Malformed MiniCPM5 tool call");
+            check(text.starts_with(prefix), "Malformed tool call");
             text.remove_prefix(prefix.size());
         };
         auto name = [&](std::string_view tag) {
             expect(tag);
             text = trim_ascii_space(text);
+            if constexpr (Qwen) {
+                expect("=");
+                auto end = text.find('>');
+                check(end != text.npos, "Unclosed tool name");
+                auto result = std::string(trim_ascii_space(text.substr(0, end)));
+                text.remove_prefix(end + 1);
+                return result;
+            }
             expect("name=");
             check(!text.empty() && (text.front() == '"' || text.front() == '\''), "Missing XML name quote");
             char quote = text.front();
@@ -3291,18 +3366,36 @@ namespace minlm {
             return result;
         };
         while (!text.empty()) {
+            if constexpr (Qwen) {
+                expect(qwen_marker);
+                text = trim_ascii_space(text);
+            }
             ToolCall call{name(call_marker), {}};
             auto tool = tools.functions.find(call.name);
             check(tool != tools.functions.end(), "Model requested an undeclared tool: " + call.name);
             text = trim_ascii_space(text);
             while (text.starts_with("<param")) {
-                auto key = name("<param");
+                auto key = name(Qwen ? "<parameter" : "<param");
                 check(tool->second.contains(key), "Model sent an undeclared tool parameter: " + key);
-                auto value = parse_xml_parameter(text);
+                std::string value;
+                if constexpr (Qwen) {
+                    constexpr auto close = "</parameter>"sv;
+                    auto end = text.find(close);
+                    check(end != text.npos, "Unclosed tool parameter");
+                    auto raw = text.substr(0, end);
+                    if (raw.starts_with('\n')) raw.remove_prefix(1);
+                    if (raw.ends_with('\n')) raw.remove_suffix(1);
+                    value = raw;
+                    text.remove_prefix(end + close.size());
+                } else value = parse_xml_parameter(text);
                 check(call.arguments.emplace(std::move(key), Json{std::move(value)}).second, "Duplicate tool parameter");
                 text = trim_ascii_space(text);
             }
             expect("</function>");
+            if constexpr (Qwen) {
+                text = trim_ascii_space(text);
+                expect("</tool_call>");
+            }
             for (const auto &[key, required] : tool->second)
                 if (required) check(call.arguments.contains(key), "Model omitted required tool parameter: " + key);
             calls.push_back(std::move(call));
@@ -3311,6 +3404,7 @@ namespace minlm {
         return calls;
     }
 
+    template <bool Qwen>
     std::string encode_results(const Json &results, const std::vector<std::string> &pending) {
         std::unordered_map<std::string, std::string> ordered;
         for (const auto &entry : results.array()) {
@@ -3324,7 +3418,8 @@ namespace minlm {
         std::string response;
         for (const auto &id : pending) {
             response += "\n<tool_response>\n";
-            for (char c : ordered.at(id)) {
+            if constexpr (Qwen) response += ordered.at(id);
+            else for (char c : ordered.at(id)) {
                 if (c == '<') response += "&lt;";
                 else if (c == '&') response += "&amp;";
                 else response += c;
@@ -3334,11 +3429,16 @@ namespace minlm {
         return response;
     }
 
-    } // namespace minicpm
+    } // namespace xml_tools
 
     const ToolParser &minicpm_tools() {
-        static constexpr ToolParser parser{minicpm::call_marker, minicpm::is_special, minicpm::describe,
-                                           minicpm::parse, minicpm::encode_results};
+        using namespace xml_tools;
+        static constexpr ToolParser parser{call_marker, is_special, describe<false>, parse<false>, encode_results<false>};
+        return parser;
+    }
+    const ToolParser &qwen35_tools() {
+        using namespace xml_tools;
+        static constexpr ToolParser parser{qwen_marker, qwen_special, describe<true>, parse<true>, encode_results<true>};
         return parser;
     }
 
@@ -3347,6 +3447,7 @@ namespace minlm {
         const bool cache = opts.session_cache && decoder.supports_session_cache();
         const auto *parser = chat_template.tool_parser();
         struct Job {
+            Clock::time_point received{};
             std::string id = "null", session, prompt, image_path;
             size_t limit = 0;
             Request request;
@@ -3401,12 +3502,24 @@ namespace minlm {
             };
             auto done = [&](const Job &job, std::string_view reason) {
                 const auto *r = job.request.get();
+                std::string metrics;
+                if (opts.stats && r) {
+                    auto rate = [](size_t tokens, Clock::duration elapsed) {
+                        return elapsed.count() > 0 ? std::to_string(tokens / std::chrono::duration<double>(elapsed).count()) : "null";
+                    };
+                    metrics = ",\"cached_tokens\":" + std::to_string(r->cached_tokens) +
+                              ",\"prefill_tokens\":" + std::to_string(r->prefill_tokens) +
+                              ",\"ttft_ms\":" + (r->completion_tokens ? std::to_string(std::chrono::duration<double, std::milli>(r->first_token - r->received).count()) : "null") +
+                              ",\"prefill_tokens_per_second\":" + rate(r->prefill_tokens, r->first_token - r->started) +
+                              ",\"decode_tokens_per_second\":" + rate(r->completion_tokens ? r->completion_tokens - 1 : 0, r->last_token - r->first_token);
+                }
                 emit(job.id, "done", "finish_reason", reason,
                      ",\"prompt_tokens\":" + std::to_string(r ? r->prompt_size : 0) +
-                     ",\"completion_tokens\":" + std::to_string(r ? r->completion_tokens : 0));
+                     ",\"completion_tokens\":" + std::to_string(r ? r->completion_tokens : 0) + metrics);
             };
             auto parse = [&](const std::string &line) {
                 Job job;
+                if (opts.stats) job.received = Clock::now();
                 try {
                     auto request = JsonParser(line).parse();
                     auto request_id = [](const Json &id) -> std::string {
@@ -3450,14 +3563,14 @@ namespace minlm {
                     }
                     if (const auto *image = request.find("image_path")) {
                         check(method == "generate", "image_path requires generate");
-                        check(decoder.supports_vision(), "image_path requires MiniCPM-V");
+                        check(decoder.supports_vision(), "image_path requires vision weights. Re-quantize older text-only checkpoints.");
                         job.image_path = image->string();
                         check(!job.image_path.empty() && job.image_path.find('\0') == std::string::npos,
                               "Invalid image_path");
                     }
                     if (const auto *tools = request.find("tools")) {
                         check(method == "generate" && parser && !job.session.empty(),
-                              "tools requires MiniCPM5 generate with a session_id");
+                              "tools requires a tool-capable model and generate with a session_id");
                         job.tools = parser->describe(*tools);
                     }
                     if (method == "reset") {
@@ -3466,7 +3579,7 @@ namespace minlm {
                         check(method == "generate" || method == "tool_result", "Unknown method " + method);
                         if (method == "tool_result") {
                             check(parser && !job.session.empty(),
-                                  "tool_result requires MiniCPM5 and a session_id");
+                                  "tool_result requires a tool-capable model and a session_id");
                             job.results = request.at("results");
                         } else {
                             job.prompt = request.at("prompt").string();
@@ -3539,8 +3652,13 @@ namespace minlm {
                             bool awaiting = tool_session && !tool_session->pending.empty();
                             check(job.results.has_value() == awaiting,
                                   awaiting ? "Submit tool_result before the next user message" : "No pending tool calls");
-                            if (job.tools || tool_session) {
-                                job.tool_mode = true;
+                            job.tool_mode = job.tools || tool_session;
+                            if (!job.image_path.empty()) {
+                                check(chat.is_empty(), "An image must start a new session. Reset this session first.");
+                                auto image = RgbImage::load(utf8_path(job.image_path));
+                                auto features = decoder.encode_image(std::move(image));
+                                job.request = chat.submit_image(job.prompt, job.limit, stream, std::move(features), system, job.thinking);
+                            } else if (job.tool_mode) {
                                 job.tool_turn = job.results ?
                                     chat_template.tool_results(parser->encode_results(*job.results, tool_session->pending)) :
                                     chat_template.tool_user(job.prompt);
@@ -3548,13 +3666,8 @@ namespace minlm {
                                 append_tokens(turn, chat_template.assistant_start(job.thinking));
                                 auto exchange = tool_session ? std::span<const int>(tool_session->exchange) : std::span<const int>{};
                                 job.request = chat.submit_turn(std::move(turn), job.limit, stream, system, exchange);
-                            } else if (job.image_path.empty()) {
-                                job.request = chat.submit_turn(chat_template.pending_turn(job.prompt, job.thinking), job.limit, stream, system);
                             } else {
-                                check(chat.is_empty(), "An image must start a new session. Reset this session first.");
-                                auto image = RgbImage::load(utf8_path(job.image_path));
-                                auto features = decoder.encode_image(std::move(image), opts.max_slices);
-                                job.request = chat.submit_image(job.prompt, job.limit, stream, std::move(features), system, job.thinking);
+                                job.request = chat.submit_turn(chat_template.pending_turn(job.prompt, job.thinking), job.limit, stream, system);
                             }
                             check(static_cast<bool>(job.request), "Input exceeds the context budget. Shorten the message.");
                         } catch (const std::exception &error) {
@@ -3562,6 +3675,10 @@ namespace minlm {
                             erase_job(current);
                             continue;
                         }
+                        job.request->received = job.received;
+                        // Qwen3.5 drops the thinking header when rendering prior assistant turns.
+                        if (parser == &qwen35_tools() && cache)
+                            job.request->cache_end -= chat_template.assistant_start(job.thinking).size();
                         job.request->prefilled_think = job.thinking && chat_template.prefills_think();
                         job.reasoning = job.tool_mode && job.thinking;
                         job.request->decode_tools = job.tool_mode;
@@ -3668,19 +3785,18 @@ namespace minlm {
         std::string dtype;
         size_t rows;
         size_t columns;
+        bool depthwise;
+        size_t patch;
     };
 
-    uint64_t convert_shard(const fs::path &input, const fs::path &output,
-                           const std::vector<std::string> &names, std::string &weight_map) {
+    uint64_t convert_shard(const fs::path &input, const fs::path &output, const std::vector<std::string> &names, std::string &weight_map) {
         SafeTensors source(input);
         std::vector<ConversionTensor> tensors;
         std::string header = "{\"__metadata__\":{\"minlm_quantization\":" + quote_json(int8_format) + "}";
         uint64_t offset = 0;
-        auto add_entry = [&](const std::string &name, std::string_view dtype, size_t rows, size_t columns,
-                             uint64_t bytes) {
-            header += "," + quote_json(name) + ":{\"dtype\":" + quote_json(dtype) + ",\"shape\":[" + std::to_string(rows);
-            if (columns) header += "," + std::to_string(columns);
-            header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + bytes) + "]}";
+        auto add_entry = [&](const std::string &name, std::string_view dtype, const std::string &shape, uint64_t bytes) {
+            header += "," + quote_json(name) + ":{\"dtype\":" + quote_json(dtype) + ",\"shape\":" + shape +
+                      ",\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + bytes) + "]}";
             offset += bytes;
             if (!weight_map.empty()) weight_map += ',';
             weight_map += quote_json(name) + ":" + quote_json(output.filename().string());
@@ -3689,18 +3805,28 @@ namespace minlm {
             const auto &info = source.tensors().at(name);
             const auto &shape = info.at("shape").array();
             const auto &dtype = info.at("dtype").string();
-            check((shape.size() == 1 || shape.size() == 2) && (dtype == "BF16" || dtype == "F32") && !name.ends_with(".minlm_scale"), "Unsupported source tensor " + name);
+            bool depthwise = shape.size() == 3 && name.ends_with(".linear_attn.conv1d.weight") && shape[1].integer() == 1;
+            bool visual = name.starts_with("model.visual.");
+            bool patch = name == "model.visual.patch_embed.proj.weight" && shape.size() == 5;
+            check((shape.size() == 1 || shape.size() == 2 || depthwise || patch) && (dtype == "BF16" || dtype == "F32") && !name.ends_with(".minlm_scale"), "Unsupported source tensor " + name);
             auto rows = shape[0].integer();
-            auto columns = shape.size() == 2 ? shape[1].integer() : 0;
+            auto columns = shape.size() == 1 ? 0 : shape.back().integer();
             check(rows > 0 && rows <= 1'000'000 && columns <= 1'000'000 && (shape.size() == 1 || columns > 0), "Invalid dimensions for " + name);
+            size_t side = patch ? columns : 0;
+            if (patch) {
+                check(side == 16, "Unsupported Qwen3.5 patch size");
+                columns = 6 * side * side;
+            }
             auto r = static_cast<size_t>(rows);
             auto c = static_cast<size_t>(columns);
-            tensors.push_back({name, dtype, r, c});
-            if (c) {
-                add_entry(name, "I8", r, c, rows * columns);
-                add_entry(scale_name(name), "F32", r, 0, rows * 4);
+            tensors.push_back({name, visual ? "BF16" : dtype, r, c, depthwise, side});
+            auto dims = dump_json(info.at("shape"));
+            if (c && !depthwise && !visual) {
+                add_entry(name, "I8", dims, rows * columns);
+                add_entry(scale_name(name), "F32", "[" + std::to_string(rows) + "]", rows * 4);
             } else {
-                add_entry(name, dtype, r, 0, rows * (dtype == "BF16" ? 2 : 4));
+                const auto &storage = tensors.back().dtype;
+                add_entry(name, storage, dims, rows * (columns ? columns : 1) * (storage == "BF16" ? 2 : 4));
             }
         }
         header += '}';
@@ -3711,8 +3837,15 @@ namespace minlm {
         write_tensor_data(file, std::span<const uint64_t>(header_size));
         file.write(header.data(), static_cast<std::streamsize>(header.size()));
         for (const auto &tensor : tensors) {
-            auto weight = source.load_weight(tensor.name, tensor.rows, tensor.columns);
-            if (!tensor.columns) {
+            auto weight = source.load_weight(tensor.name, tensor.rows, tensor.columns, tensor.depthwise, tensor.patch);
+            if (!tensor.columns || tensor.depthwise || tensor.name.starts_with("model.visual.")) {
+                if (tensor.dtype == "BF16" && !weight.fp32.empty()) {
+                    weight.bf16.reserve(weight.fp32.size());
+                    for (float x : weight.fp32) {
+                        auto bits = std::bit_cast<uint32_t>(x);
+                        weight.bf16.push_back(static_cast<uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16));
+                    }
+                }
                 if (tensor.dtype == "BF16") write_tensor_data(file, std::span<const uint16_t>(weight.bf16));
                 else write_tensor_data(file, std::span<const float>(weight.fp32));
                 continue;
@@ -3740,26 +3873,31 @@ namespace minlm {
         file.close();
         return offset;
     }
+
     void quantize_model(const fs::path &input, const fs::path &output) {
         Config config(read_json(input / "config.json"));
         auto index_file = input / "model.safetensors.index.json";
         bool sharded = fs::exists(index_file);
         std::map<std::string, std::vector<std::string>> shards;
+        auto include = [&](const std::string &name) {
+            return config.architecture != Architecture::qwen35 || name.starts_with("model.language_model.") || name.starts_with("model.visual.") ||
+                   (!config.tied && name == "lm_head.weight");
+        };
         if (sharded) {
             auto index = read_json(index_file);
             for (const auto &[name, entry] : index.at("weight_map").object())
-                shards[checked_shard_name(entry.string())].push_back(name);
+                if (include(name)) shards[checked_shard_name(entry.string())].push_back(name);
         } else {
             SafeTensors source(input / "model.safetensors");
             for (const auto &[name, tensor] : source.tensors())
-                if (name != "__metadata__") shards["model.safetensors"].push_back(name);
+                if (name != "__metadata__" && include(name)) shards["model.safetensors"].push_back(name);
         }
         check(!shards.empty(), "No tensors to convert");
         check(fs::create_directory(output), "Output directory already exists");
         try {
             for (const char *name : {"config.json", "tokenizer.json"})
                 fs::copy_file(input / name, output / name);
-            for (const char *name : {"tokenizer_config.json", "generation_config.json", "special_tokens_map.json",
+            for (const char *name : {"tokenizer_config.json", "preprocessor_config.json", "generation_config.json", "special_tokens_map.json",
                                      "README.md", "LICENSE", "LICENSE.txt", "NOTICE"})
                 if (fs::exists(input / name)) fs::copy_file(input / name, output / name);
             std::string weight_map;
@@ -3796,7 +3934,7 @@ namespace minlm {
                          "                       [--kv-mib N | --memory-utilization F]\n"
                          "                       [--stdio | --batch FILE|-] [--batch-size N] [--batch-tokens N] [--stats]\n"
                          "                       [--no-session-cache] [--no-warmup] [--thinking | --no-thinking]\n"
-                         "                       [--image FILE.ppm --prompt TEXT] [--max-slices N]\n"
+                         "                       [--image FILE.ppm --prompt TEXT]\n"
                          "       minlm quantize INPUT_DIR OUTPUT_DIR --dtype int8\n"
                          "Chat commands: /reset and /quit. Batch input is one prompt per line.\n";
             return argc == 1 ? 1 : 0;
@@ -3807,8 +3945,8 @@ namespace minlm {
         check(!opts.thinking || config.architecture != Architecture::olmoe, "OLMoE does not support thinking mode");
         check(opts.image_file.empty() == !opts.prompt, "--image and --prompt must be supplied together");
         if (opts.prompt)
-            check(config.architecture == Architecture::minicpmv && !opts.stdio && opts.batch_file.empty(),
-                  "--image requires MiniCPM-V and standalone generation");
+            check(config.vision && !opts.stdio && opts.batch_file.empty(),
+                  "--image requires Qwen3.5 and standalone generation");
         check(opts.context <= config.context, "--context exceeds the model context limit");
         check(opts.batch_tokens >= opts.batch_size, "--batch-tokens must be at least --batch-size");
         size_t width = config.kv_heads * config.head_dim;
@@ -3817,8 +3955,8 @@ namespace minlm {
         uint64_t pages = opts.kv_mib ? (uint64_t{opts.kv_mib} << 20) / page_bytes : minimum_pages;
         check(pages >= minimum_pages && pages <= std::numeric_limits<size_t>::max(),
               "--kv-mib must hold one sequence at the configured context limit");
-        bool hybrid = config.architecture == Architecture::minicpmv;
-        std::string_view model_name = hybrid ? "MiniCPM-V" : config.architecture == Architecture::olmoe ? "OLMoE" :
+        bool hybrid = config.hybrid();
+        std::string_view model_name = hybrid ? "Qwen3.5" : config.architecture == Architecture::olmoe ? "OLMoE" :
                                       config.architecture == Architecture::minicpm5 ? "MiniCPM5" : "Qwen";
         std::cerr << "Loading " << model_name << " weights and tokenizer...\n";
         Tokenizer tokenizer(opts.model / "tokenizer.json", config);
@@ -3856,7 +3994,7 @@ namespace minlm {
                          opts.context, opts.batch_size, opts.batch_tokens);
         if (opts.prompt) {
             auto image = RgbImage::load(utf8_path(opts.image_file));
-            auto features = model->encode_image(std::move(image), opts.max_slices);
+            auto features = model->encode_image(std::move(image));
             Chat chat(chat_template, engine, opts.seed);
             auto request = chat.submit_image(*opts.prompt, opts.max_tokens,
                 [](std::string_view text) { std::cout << text << std::flush; }, std::move(features));

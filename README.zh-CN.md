@@ -1,6 +1,8 @@
 # minlm.cpp
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [v1.0](CHANGELOG.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [v1.1.0](CHANGELOG.md)
+
+[贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [MIT 许可证](LICENSE)
 
 **M**icro **I**nference **N**ode for **L**anguage **M**odels（语言模型微型推理节点）—— 一个面向现代 Agent 与多模态场景的、单文件零依赖系统级推理节点。
 
@@ -8,7 +10,7 @@
 
 - **分页 KV 缓存与连续批处理。** 基于块的 KV 内存管理，支持前缀缓存复用（Prefix Caching）、请求抢占（Preemption）以及分块预填充（Chunked Prefill）。
 - **原生零转换权重加载。** 直接解析 Hugging Face 原始权重（支持分片文件与内置 INT8 量化）及 `tokenizer.json`。
-- **多模态与 MoE 架构支持。** 内置纯 CPU 视觉切片编码器（`MiniCPM-V`）以及 Top-K 专家路由分发（`OLMoE`）。
+- **多模态与 MoE 架构支持。** 内置纯 CPU 视觉编码器（Qwen3.5）以及 Top-K 专家路由分发（`OLMoE`）。
 - **Agent 原生 JSONL 协议。** 支持多路并发复用的有状态 `stdio` 进程间通信，内置多轮会话缓存与原生 `tool_call` / `tool_result` 工具调用闭环。
 
 
@@ -27,7 +29,7 @@ cmake --build build --config Release --parallel
 
 ## 对话
 
-将可执行文件指向本地的 Qwen3-0.6B、OLMoE-1B-7B-0125-Instruct、MiniCPM-V-4.7-1B 或 MiniCPM5 目录。目录中需包含 `config.json`、`tokenizer.json`，以及 `model.safetensors` 或 SafeTensors 索引文件及其全部分片。程序会根据配置自动选择模型和对话模板。
+将可执行文件指向本地的 Qwen3-0.6B、OLMoE-1B-7B-0125-Instruct、Qwen3.5-4B、Qwen3.5-9B 或 MiniCPM5 目录。目录中需包含 `config.json`、`tokenizer.json`，以及 `model.safetensors` 或 SafeTensors 索引文件及其全部分片。程序会根据配置自动选择模型和对话模板。
 
 ```sh
 ./build/bin/minlm /path/to/Qwen3-0.6B --temperature 0 --max-tokens 128
@@ -40,7 +42,7 @@ cmake --build build --config Release --parallel
 
 采样默认值为 `--temperature 0.6 --top-p 0.95 --top-k 20`。Top-K 接受正整数，Top-P 取值范围为 (0, 1]，在前 K 个候选中按累计概率筛选。`--temperature 0` 使用贪心解码，跳过这两项筛选。
 
-用 `--thinking` 开启思考，`--no-thinking` 关闭（默认）。支持 Qwen3、MiniCPM5 和 MiniCPM-V，OLMoE 开启时会报错。stdio 的 `generate` 和 `tool_result` 可用布尔字段 `enable_thinking` 仅覆盖本次请求，省略时使用启动参数。思考内容通过原有 `delta` 事件输出，带有 `<think>` 标记。生成的思考 Token 也占用 `max_tokens`，请为最终答案留出空间。
+用 `--thinking` 开启思考，`--no-thinking` 关闭（默认）。支持 Qwen3、Qwen3.5、MiniCPM5，OLMoE 开启时会报错。stdio 的 `generate` 和 `tool_result` 可用布尔字段 `enable_thinking` 仅覆盖本次请求，省略时使用启动参数。思考内容通过原有 `delta` 事件输出，带有 `<think>` 标记。生成的思考 Token 也占用 `max_tokens`，请为最终答案留出空间。
 
 交互模式和 `--stdio` 默认在首次提示或发送 `ready` 前做一次文本预热。可用 `--no-warmup` 关闭。批处理和单次图片推理默认跳过预热，启用自动内存估算时除外。运行 `python3 tests/warmup.py MODEL_DIR` 可对比启动、请求到首个 `delta` 和总耗时。
 
@@ -49,11 +51,16 @@ cmake --build build --config Release --parallel
 传入一张 8 位二进制 RGB PPM（P6）文件和一个问题，即可进行单图生成。
 
 ```sh
-./build/bin/minlm /path/to/MiniCPM-V-4.7-1B \
+./build/bin/minlm /path/to/Qwen3.5-4B-INT8-Vision \
   --image photo.ppm --prompt "Describe this image." --threads 8 --temperature 0
 ```
 
-CPU 编码器使用双三次（bicubic）缩放和 16 倍视觉下采样。面积超过 448 × 448 像素的图像可以使用缩略图加一组细节切片（crops）。`--max-slices` 默认将细节切片数量限制为 9。使用 `--max-slices 0` 可进行仅缩略图推理；如果视觉 token 和文本无法放入配置的上下文，也可调低该上限。图像的后续追问请使用 JSONL。
+Qwen3.5-4B 和 9B 使用相同的图片入口。程序按 32 像素对齐尺寸，大图会缩小到最多 512 个视觉 token。请为图片、问题和回答预留上下文。
+
+```sh
+./build/bin/minlm quantize /path/to/Qwen3.5-4B /path/to/Qwen3.5-4B-INT8-Vision --dtype int8
+./build/bin/minlm /path/to/Qwen3.5-4B-INT8-Vision --image photo.ppm --prompt "描述这张图片" --context 2048
+```
 
 ## 基于 stdio 的 JSONL
 
@@ -83,6 +90,8 @@ CPU 编码器使用双三次（bicubic）缩放和 16 倍视觉下采样。面�
 
 ### stdio 上的工具调用
 
+Qwen3.5-4B 和 9B 默认将工具定义放在系统指令之前。
+
 MiniCPM5 将系统指令和工具定义放在同一条 system 消息中。默认在指令后加两个换行再附上工具定义。若 `system_prompt` 包含 `<tool_def_sep>`，则用工具定义替换该标记。
 
 以文本模式启动 MiniCPM5，并给工具定义和结果留足上下文。
@@ -97,7 +106,7 @@ MiniCPM5 将系统指令和工具定义放在同一条 system 消息中。默认
 {"id":1,"method":"generate","session_id":"weather","prompt":"Call get_weather for Paris, then report the result.","tools":[{"type":"function","function":{"name":"get_weather","description":"Look up weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
 ```
 
-服务端解析完整的 MiniCPM5 XML 工具调用，并用服务端分配的 ID 上报。调用之外的答案文本仍以 `delta` 事件流式输出。
+服务端解析完整的 Qwen3.5 或 MiniCPM5 XML 工具调用，并用服务端分配的 ID 上报。调用之外的答案文本仍以 `delta` 事件流式输出。
 
 ```jsonl
 {"id":1,"event":"tool_call","call_id":"call-1","name":"get_weather","arguments":{"city":"Paris"}}
@@ -114,7 +123,7 @@ MiniCPM5 将系统指令和工具定义放在同一条 system 消息中。默认
 
 ### stdio 上的图像对话
 
-使用 `--stdio` 启动 MiniCPM-V，并在新会话第一个请求的 `image_path` 中传入本地 P6 图像路径。相对路径相对于 minlm 进程的工作目录解析。
+使用 `--stdio` 启动 Qwen3.5，并在新会话第一个请求的 `image_path` 中传入本地 P6 图像路径。相对路径相对于 minlm 进程的工作目录解析。
 
 ```jsonl
 {"id":1,"method":"generate","session_id":"photo","image_path":"/path/to/photo.ppm","prompt":"What is in this image?"}
@@ -122,27 +131,28 @@ MiniCPM5 将系统指令和工具定义放在同一条 system 消息中。默认
 {"id":3,"method":"reset","session_id":"photo"}
 ```
 
-后续请求会复用该会话中保留的缩略图与切片嵌入。裁剪较早的回复时，初始图像消息仍会保留在上下文中。`reset` 会释放该会话的图像与历史，并允许换用其他图像。
+后续请求会复用该会话中保留的图像特征。裁剪较早的回复时，初始图像消息仍会保留在上下文中。`reset` 会释放该会话的图像与历史，并允许换用其他图像。
 
-MiniCPM-V 的 stdio 模式还会保存每个会话已计算的 prompt 前缀，连同其分页 KV 和循环状态。下一轮若新的 token 化 prompt 以保存的前缀开头，就复用该状态；历史裁剪后若前缀不匹配，则重新做完整 prefill。该缓存最多保留四个空闲会话，并在 KV 页压力下淘汰最旧的条目。`reset` 会释放保存的前缀。使用 `--no-session-cache` 可在相同图像特征下测量完整 prefill 基线。使用 `--stats` 时，`session_reused_tokens` 和 `session_cache_evictions` 分别报告解码器前缀复用和缓存淘汰情况；`image_encodes` 统计跨请求编码的图像数；`image_crops` 统计缩略图与细节切片数；`image_tokens` 统计它们产生的视觉 token 数。复用缓存嵌入的后续请求不会增加这些计数。
+使用 `--stdio --stats` 时，生成请求的 `done` 事件包含 `cached_tokens`（复用量）、`prefill_tokens`（实际计算量）、`ttft_ms`（开始解析请求到首个生成 token，含排队）、`prefill_tokens_per_second`（首次前向到首个生成 token）和 `decode_tokens_per_second`（首个到最后一个生成 token，不计首个）。无法计算的速率为 `null`。工具执行耗时由调用方记录。
+
+Qwen3.5 的 stdio 模式还会保存每个会话已计算的 prompt 前缀，连同其分页 KV 和循环状态。下一轮若新的 token 化 prompt 以保存的前缀开头，就复用该状态；历史裁剪后若前缀不匹配，则重新做完整 prefill。该缓存最多保留四个空闲会话，并在 KV 页压力下淘汰最旧的条目。`reset` 会释放保存的前缀。使用 `--no-session-cache` 可在相同图像特征下测量完整 prefill 基线。使用 `--stats` 时，`session_reused_tokens` 和 `session_cache_evictions` 分别报告解码器前缀复用和缓存淘汰情况；`image_encodes` 统计跨请求编码的图像数；`image_tokens` 统计它们产生的视觉 token 数。复用缓存嵌入的后续请求不会增加这些计数。
 
 ## 单图基准测试
 
-构建可选的 C++ 基准程序，并传入带标签 P6 图像的 JSON 清单。程序会以贪心解码依次运行缩略图、切片以及任何标注的裁剪区域。
+使用带标准答案的 P6 图片测试 Qwen3.5-4B 或 9B。基准程序采用贪心解码，每张图片只编码一次。
 
 ```sh
 cmake --build build --config Release --target minlm-vision-bench
-./build/bin/minlm-vision-bench /path/to/MiniCPM-V-4.7-1B cases.json 8 2048 32 9 compare
+./build/bin/minlm-vision-bench /path/to/Qwen3.5-4B-INT8-Vision cases.json 8 2048 32 compare
 ```
 
-可选的位置参数依次为：线程数、上下文、每轮最大输出 token 数、最大细节切片数、会话缓存模式。`on`（默认）表示 stdio 的缓存行为，`off` 表示完整 prefill，`compare` 表示两者都运行。在 `compare` 模式下，两个会话消费同一份编码后的图像，测得的视觉耗时同时计入两者的首轮计时。基准程序会将每个答案与结束原因同关闭缓存的运行结果进行比对，不一致时以状态码 2 退出。清单包含一个 `cases` 数组；图像路径相对于清单文件解析；裁剪边界为零基像素坐标，顺序为 left、top、width、height。提供的裁剪区域需包含该用例所有轮次的答案。
+可选参数依次为线程数、上下文长度、每轮最大生成 token 数和缓存模式。`on`（默认）复用会话前缀，`off` 重新计算完整输入，`compare` 对比两种模式的答案和结束原因，不一致时返回状态码 2。图片路径相对于 JSON 清单所在目录解析。
 
 ```json
 [
   {
     "id": "invoice-number",
     "image": "invoice.ppm",
-    "crop": [560, 64, 320, 96],
     "turns": [
       {"prompt": "Return only the invoice number.", "expected": "INV-1048"},
       {"prompt": "Read the complete number again.", "expected": "INV-1048"}
@@ -151,7 +161,7 @@ cmake --build build --config Release --target minlm-vision-bench
 ]
 ```
 
-输出为 JSONL。每轮报告答案、去除外层 ASCII 空白后的精确匹配结果、首个流式文本的耗时，以及分别的视觉、解码器 prefill 与解码器 decode 耗时。计时不包含模型启动和图像文件加载；解码器耗时衡量模型前向计算，首个输出 token 由 prefill 产生。每行包含复用的会话前缀 token 数。最后的记录按图像模式、缓存设置和轮次汇总精确匹配数与 P50/P95 首文本延迟。后续轮次在该模式下复用已编码的图像。标注裁剪衡量的是已知区域内的识别能力，因此其结果不包含在整页上定位该区域的成本。
+每轮输出一条 JSONL，记录答案、去除首尾空白后的精确匹配结果、视觉 token 数、会话复用量及各阶段耗时。首轮延迟包含视觉编码，排除模型加载和文件读取。`compare` 模式将同一次视觉编码耗时计入双方首轮。最后按缓存模式和轮次汇总匹配数及首段文本延迟 P50/P95。
 
 ## INT8 权重
 
@@ -161,6 +171,8 @@ cmake --build build --config Release --target minlm-vision-bench
 ./build/bin/minlm quantize /path/to/OLMoE-BF16 /path/to/OLMoE-INT8 --dtype int8
 ./build/bin/minlm /path/to/OLMoE-INT8 --context 128 --threads 6
 ```
+
+Qwen3.5-4B 和 9B 将文本矩阵量化为 INT8，视觉权重保留 BF16，深度卷积权重保持原始精度。旧版纯文本 INT8 目录仍可用于文本推理。图片输入需要从原始多模态模型重新量化到新目录。
 
 转换器会写出 SafeTensors 文件：矩阵权重为对称的逐行 INT8 量化，并附带独立的 F32 scale 张量；一维张量保持原始精度。加载器会自动识别 minlm 的布局。转换时一次读取一个张量；推理时转换后的权重会直接载入内存。
 
@@ -174,7 +186,7 @@ cmake --build build --config Release --target minlm-vision-bench
 ```
 
 - `--batch-size` 限制同时活跃的请求数。`--batch-tokens` 限制每个调度步计算的 token 数，且不得小于 batch size。
-- `--memory-utilization 0.8` 将物理内存的 80% 作为进程预算。取值范围为 (0, 1]，与 `--kv-mib`、`--no-warmup` 互斥。启用后所有模式都会在创建正式页池前预热预填充和解码。进程预算扣除峰值驻留内存后，留出 5% 余量，其余按整页计算容量。Linux 下若检测到 cgroup 内存上限，则按该上限与物理内存的较小值计算预算。实际用量过高可能触发交换或内存不足。若不足一个完整上下文则启动失败。加 `--stats` 可查看内存和单页大小（字节）及 `kv_pages`。页数据仍按需分配。启动估算无法强制限制进程内存。MiniCPM-V 会加载视觉权重，但不会模拟图片编码，处理图片或高并发时请多留余量。
+- `--memory-utilization 0.8` 将物理内存的 80% 作为进程预算。取值范围为 (0, 1]，与 `--kv-mib`、`--no-warmup` 互斥。启用后所有模式都会在创建正式页池前预热预填充和解码。进程预算扣除峰值驻留内存后，留出 5% 余量，其余按整页计算容量。Linux 下若检测到 cgroup 内存上限，则按该上限与物理内存的较小值计算预算。实际用量过高可能触发交换或内存不足。若不足一个完整上下文则启动失败。加 `--stats` 可查看内存和单页大小（字节）及 `kv_pages`。页数据仍按需分配。启动估算无法强制限制进程内存。Qwen3.5 会加载可用的视觉权重，但不会模拟图片编码，处理图片或高并发时请多留余量。
 - `--kv-mib` 限制 KV 张量的存储。默认情况下，页池能为配置上下文上限下的单条序列提供足够的页，页按需分配。设置更大的预算可以让更多请求常驻内存。
 - `--stats` 将已计算 token 数、复用的前缀 token 数、抢占次数与峰值活跃请求数打印到 stderr。
 
