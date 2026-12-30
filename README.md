@@ -1,6 +1,6 @@
 # minlm.cpp
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [v1.1.0](CHANGELOG.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [v1.2.0](CHANGELOG.md)
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE)
 
@@ -52,6 +52,8 @@ JSONL chat. A temperature of zero selects greedy decoding. All model weights
 are loaded into RAM. The official OLMoE weights alone take about 13.8 GB.
 
 Sampling defaults to `--temperature 0.6 --top-p 0.95 --top-k 20`. Top-K accepts positive integers. Top-P accepts values in (0, 1] and applies within the top K candidates. Greedy decoding (`--temperature 0`) bypasses both filters.
+
+Use `--ngram --temperature 0` for single-request speculative decoding (batch size 1). It matches 3–12 recent tokens against earlier text and verifies one candidate at a time. Repetitive edits may benefit. Batched floating-point arithmetic can change close token choices. Disabled by default.
 
 Use `--thinking` to enable thinking or `--no-thinking` to disable it (default).
 Qwen3, Qwen3.5, and MiniCPM5 support this option. OLMoE rejects it when enabled.

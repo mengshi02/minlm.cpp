@@ -1,6 +1,6 @@
 # minlm.cpp
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [v1.1.0](CHANGELOG.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [v1.2.0](CHANGELOG.md)
 
 [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [MIT 许可证](LICENSE)
 
@@ -41,6 +41,8 @@ cmake --build build --config Release --parallel
 每行输入一条消息。使用 `/reset` 清空会话，使用 `/quit` 退出。默认上下文为 2,048 token，可用 `--context` 修改，`--threads` 设置 CPU 线程数。需要为回复腾出空间时，会丢弃较早的完整轮次。`temperature` 为 0 表示贪心解码。所有模型权重都会加载到内存中，官方 OLMoE 权重本身约占 13.8 GB。
 
 采样默认值为 `--temperature 0.6 --top-p 0.95 --top-k 20`。Top-K 接受正整数，Top-P 取值范围为 (0, 1]，在前 K 个候选中按累计概率筛选。`--temperature 0` 使用贪心解码，跳过这两项筛选。
+
+使用 `--ngram --temperature 0` 开启单请求投机解码（批大小为 1），默认关闭。引擎在已有文本中匹配最近 3～12 个 Token，每次验证 1 个候选，适合重复内容较多的代码修改。批量浮点运算的舍入差异可能影响分数非常接近的候选排序。
 
 用 `--thinking` 开启思考，`--no-thinking` 关闭（默认）。支持 Qwen3、Qwen3.5、MiniCPM5，OLMoE 开启时会报错。stdio 的 `generate` 和 `tool_result` 可用布尔字段 `enable_thinking` 仅覆盖本次请求，省略时使用启动参数。思考内容通过原有 `delta` 事件输出，带有 `<think>` 标记。生成的思考 Token 也占用 `max_tokens`，请为最终答案留出空间。
 

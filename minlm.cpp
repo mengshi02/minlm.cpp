@@ -903,8 +903,7 @@ namespace minlm {
             size_t operator()(const Prefix &prefix) const {
                 uint64_t hash = prefix.parent;
                 for (int token : prefix.tokens)
-                    hash ^= static_cast<uint32_t>(token) + 0x9e3779b97f4a7c15ull +
-                            (hash << 6) + (hash >> 2);
+                    hash ^= static_cast<uint32_t>(token) + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
                 return static_cast<size_t>(hash);
             }
         };
@@ -1052,6 +1051,7 @@ namespace minlm {
         }
         using RecurrentState = std::vector<Floats>;
         const RecurrentState &recurrent() const { return recurrent_; }
+        void restore_recurrent(RecurrentState &saved) { recurrent_.swap(saved); }
         void keep_prefix(size_t length, RecurrentState state) {
             size_t pages = BlockManager::pages_for(length);
             while (pages_.size() > pages) {
@@ -1142,23 +1142,35 @@ namespace minlm {
             return (sum[0] + sum[1]) + (sum[2] + sum[3]);
         }
 
+        // Share converted weights across tokens with at most 64 independent accumulators.
+        template <size_t Count>
+        static constexpr size_t int8_lanes = Count == 1 ? 64 : Count == 2 ? 32 : 16;
+        template <size_t Count>
+        static void int8_tile(const int8_t *weights, size_t columns, float scale, size_t row,
+                              const LinearSample *samples) {
+            constexpr size_t lanes = int8_lanes<Count>;
+            float sums[Count][lanes]{};
+            for (size_t col = 0; col < columns; col += lanes)
+                for (size_t k = 0; k < lanes; ++k) {
+                    float w = weights[col + k];
+                    for (size_t i = 0; i < Count; ++i)
+                        sums[i][k] += w * samples[i].input[col + k];
+                }
+            for (size_t i = 0; i < Count; ++i) {
+                for (size_t step = lanes / 2; step; step /= 2)
+                    for (size_t k = 0; k < step; ++k) sums[i][k] += sums[i][k + step];
+                samples[i].output[row] = sums[i][0] * scale;
+            }
+        }
     public:
         explicit CPU(size_t threads) : workers_(threads) {}
         static void linear_rows(const Weight &weight, std::span<const float> input,
                                 size_t first, std::span<float> output) {
-            // Wide independent accumulators let the compiler vectorize INT8 conversion and MACs.
-            constexpr size_t lanes = 64;
-            if (!weight.int8.empty() && weight.columns % lanes == 0) {
-                for (size_t row = 0; row < output.size(); ++row) {
-                    const auto *w = weight.int8.data() + (first + row) * weight.columns;
-                    float sum[lanes]{};
-                    for (size_t j = 0; j < weight.columns; j += lanes)
-                        for (size_t k = 0; k < lanes; ++k)
-                            sum[k] += float(w[j + k]) * input[j + k];
-                    for (size_t step = lanes / 2; step; step /= 2)
-                        for (size_t k = 0; k < step; ++k) sum[k] += sum[k + step];
-                    output[row] = sum[0] * weight.scales[first + row];
-                }
+            if (!weight.int8.empty() && weight.columns % int8_lanes<1> == 0) {
+                LinearSample sample{input.data(), output.data()};
+                for (size_t row = 0; row < output.size(); ++row)
+                    int8_tile<1>(weight.int8.data() + (first + row) * weight.columns, weight.columns,
+                                 weight.scales[first + row], row, &sample);
                 return;
             }
             auto project = [&](const auto *weights, const float *scales) {
@@ -1263,6 +1275,10 @@ namespace minlm {
         template <size_t Count, class T>
         static void linear_tile(const T *weights, size_t columns, float scale, size_t row,
                                 const LinearSample *samples) {
+            if constexpr (std::is_same_v<T, int8_t>) {
+                if (columns % int8_lanes<Count> == 0)
+                    return int8_tile<Count>(weights, columns, scale, row, samples);
+            }
             std::array<std::array<float, 4>, Count> sums{};
             size_t col = 0;
             for (; col + 3 < columns; col += 4) {
@@ -1317,9 +1333,10 @@ namespace minlm {
         void project_batch(const Weight &w, std::span<const float> input, std::span<float> output,
                            const Weight *up = nullptr) {
             const size_t count = input.size() / w.columns;
-            // Keep up to one small tile on the direct kernel. Pad larger tails only in scratch.
+            // Use up to two direct INT8 tiles before padding to a full packed tile.
+            const size_t direct = !w.int8.empty() && w.columns % int8_lanes<token_tile> == 0 ? 2 * token_tile : token_tile;
             const size_t tail = count % packed_tokens;
-            const size_t packed = w.columns % 4 ? 0 : count - (tail <= token_tile ? tail : 0);
+            const size_t packed = w.columns % 4 ? 0 : count - (tail <= direct ? tail : 0);
             if (packed) pack_inputs(input.first(packed * w.columns), w.columns);
             workers_.rows(w.rows, [&](size_t first, size_t last) {
                 for (size_t row = first; row < last; ++row) {
@@ -1691,8 +1708,10 @@ namespace minlm {
             fail("Image input is unsupported");
         }
         virtual void print_image_stats(std::ostream &) const {}
+        // Pair verification returns both logits and saves recurrent state after the first token.
         virtual std::span<const float> forward_prefill(BlockTable &state,
-                                                       std::span<const int> tokens, bool need_logits) = 0;
+                                                       std::span<const int> tokens, bool need_logits,
+                                                       BlockTable::RecurrentState *checkpoint = nullptr) = 0;
         virtual std::span<const float> forward_decode(std::span<BlockTable *const> states,
                                                       std::span<const int> tokens) = 0;
     };
@@ -1760,12 +1779,12 @@ namespace minlm {
             return logits_;
         }
         std::span<const float> forward_prefill(BlockTable &sequence, std::span<const int> tokens,
-                                               bool need_logits) override {
+                                               bool need_logits, BlockTable::RecurrentState *checkpoint = nullptr) override {
             if (tokens.size() == 1) {
                 check(sequence.reserved_tokens() && sequence.position() < context_, "Invalid prefill position");
                 return forward(sequence, tokens.front(), need_logits);
             }
-            return forward_batch(sequence, tokens, {}, need_logits);
+            return forward_batch(sequence, tokens, {}, need_logits, checkpoint != nullptr);
         }
         std::span<const float> forward_decode(std::span<BlockTable *const> lanes,
                                               std::span<const int> tokens) override {
@@ -1776,7 +1795,7 @@ namespace minlm {
     private:
         // Empty lanes indicate consecutive tokens in one prompt. Decode has one sequence per token.
         std::span<const float> forward_batch(const BlockTable &sequence, std::span<const int> tokens,
-                                             std::span<BlockTable *const> lanes, bool need_logits) {
+                                             std::span<BlockTable *const> lanes, bool need_logits, bool all_logits = false) {
             size_t start = sequence.position();
             size_t count = tokens.size();
             check(count > 0, "Empty model batch");
@@ -1841,7 +1860,7 @@ namespace minlm {
                 backend_->add(x, projected);
             }
             if (!need_logits) return {};
-            if (!lanes.empty()) {
+            if (all_logits || !lanes.empty()) {
                 normalize(final_norm_);
                 batch_.logits.resize(count * c.vocab);
                 backend_->linear_batch(c.tied ? embeddings_ : head_, normalized, batch_.logits);
@@ -1881,11 +1900,12 @@ namespace minlm {
               out(file.load_weight(p + "out_proj.weight", c.hidden, z.rows)) {}
 
         void forward(Backend &backend, const Config &c, BlockTable &state, size_t layer,
-                     const Floats &input, Floats &output, AttentionWorkspace &work) const {
+                     const Floats &input, Floats &output, AttentionWorkspace &work, Floats *saved) const {
             size_t kdim = c.linear_k_dim, vdim = c.linear_v_dim, kernel = c.conv_width;
             size_t key_width = c.linear_k_heads * kdim;
             size_t conv_size = qkv.rows * kernel;
             auto &memory = state.recurrent_state(layer, conv_size + c.linear_v_heads * kdim * vdim);
+            if (saved) saved->resize(memory.size());
             size_t count = input.size() / c.hidden;
             auto &projections = work[0], &gates = work[1], &betas = work[2], &decays = work[3];
             auto &outputs = work[4], &scratch = work[5];
@@ -1903,6 +1923,7 @@ namespace minlm {
                     for (size_t tap = 0; tap < kernel; ++tap) sum += window[tap] * conv.at(base + tap);
                     projected[channel] = sum * sigmoid(sum);
                 }
+                if (saved && !t) std::copy_n(memory.data(), conv_size, saved->data());
                 for (size_t head = 0; head < c.linear_k_heads; ++head) {
                     auto q = projected.subspan(head * kdim, kdim);
                     auto k = projected.subspan(key_width + head * kdim, kdim);
@@ -1950,6 +1971,7 @@ namespace minlm {
                                 cell += k[i] * delta[j];
                                 result[j] += q[i] * cell;
                             }
+                        if (saved && !t) std::copy_n(matrix, kdim * vdim, saved->data() + conv_size + head * kdim * vdim);
                         backend.rms_forward(result, norm, c.epsilon, result);
                         for (size_t j = 0; j < vdim; ++j) {
                             float g = gates[index * vdim + j];
@@ -2312,7 +2334,9 @@ namespace minlm {
                 cos_[t * frequencies_.size() + i] = std::cos(angle);
             }
         }
-        void forward_tokens(BlockTable &state, std::span<const int> tokens, bool need_logits) {
+        void forward_tokens(BlockTable &state, std::span<const int> tokens, bool need_logits,
+                            BlockTable::RecurrentState *checkpoint) {
+            if (checkpoint) checkpoint->resize(layers_.size());
             const auto &c = config_;
             size_t count = tokens.size(), position = state.position();
             x_.resize(count * c.hidden);
@@ -2331,7 +2355,8 @@ namespace minlm {
                 const auto &layer = layers_[i];
                 normalize(layer.input_norm);
                 if (const auto *delta = std::get_if<DeltaAttention>(&layer.attention))
-                    delta->forward(*backend_, c, state, i, normalized_, projected_, attention_work_);
+                    delta->forward(*backend_, c, state, i, normalized_, projected_, attention_work_,
+                                   checkpoint ? &(*checkpoint)[i] : nullptr);
                 else
                     std::get<GatedAttention>(layer.attention).forward(*backend_, c, state, kv_layer++, position, normalized_, projected_, sin_, cos_, scores_, attention_work_);
                 backend_->add(x_, projected_);
@@ -2342,7 +2367,11 @@ namespace minlm {
                 } else layer.mlp.forward_batch(*backend_, normalized_, projected_, gate_);
                 backend_->add(x_, projected_);
             }
-            if (need_logits) {
+            if (checkpoint) {
+                normalize(norm_);
+                decoded_.resize(count * c.vocab);
+                backend_->linear_batch(c.tied ? embeddings_ : head_, normalized_, decoded_);
+            } else if (need_logits) {
                 auto last = std::span(normalized_).first(c.hidden);
                 backend_->rms_forward(std::span(x_).last(c.hidden), norm_, c.epsilon, last);
                 backend_->linear(c.tied ? embeddings_ : head_, last, logits_);
@@ -2402,8 +2431,10 @@ namespace minlm {
             out << " image_encodes=" << image_encodes_ << " image_tokens=" << image_tokens_;
         }
 
-        std::span<const float> forward_prefill(BlockTable &state, std::span<const int> tokens, bool need_logits) override {
-            if (!tokens.empty()) forward_tokens(state, tokens, need_logits);
+        std::span<const float> forward_prefill(BlockTable &state, std::span<const int> tokens,
+                                               bool need_logits, BlockTable::RecurrentState *checkpoint = nullptr) override {
+            if (!tokens.empty()) forward_tokens(state, tokens, need_logits, checkpoint);
+            if (checkpoint) return decoded_;
             return need_logits ? std::span<const float>(logits_) : std::span<const float>{};
         }
         std::span<const float> forward_decode(std::span<BlockTable *const> states, std::span<const int> tokens) override {
@@ -2811,14 +2842,15 @@ namespace minlm {
                         end_position = request.cache_end;
                     size_t count = request.block_table.reserve_tokens(
                         std::min({allowance, max_microbatch, end_position - position}));
-                    allowance -= count;
-                    remaining -= count;
-                    stats_.evaluated += count;
                     if (count > 1) {
                         ++stats_.prefill_chunks;
                         stats_.max_prefill_chunk = std::max(stats_.max_prefill_chunk, count);
                     }
-                    if (run_prefill(request, count)) break;
+                    bool generated = run_prefill(request, count, allowance);
+                    allowance -= count;
+                    remaining -= count;
+                    stats_.evaluated += count;
+                    if (generated) break;
                 }
                 if (suspended) break;
                 if (request.done) current = active_.erase(current);
@@ -2832,6 +2864,7 @@ namespace minlm {
         Sampler &sampler_;
         std::vector<BlockTable *> lanes_;
         Tokens tokens_, sampled_;
+        BlockTable::RecurrentState checkpoint_;
 
     public:
         ModelRunner(Decoder &model, Sampler &sampler) : model_(model), sampler_(sampler) {}
@@ -2843,6 +2876,17 @@ namespace minlm {
             auto logits = model_.forward_prefill(request.block_table, input, last);
             request.commit_tokens(count);
             if (last) return sampler_.forward(logits, request.random);
+            return std::nullopt;
+        }
+        std::optional<int> verify(Sequence &request, int draft, int &first) {
+            auto &state = request.block_table;
+            std::array pair{request.tokens.back(), draft};
+            auto logits = model_.forward_prefill(state, pair, true, &checkpoint_);
+            size_t vocab = logits.size() / 2;
+            first = sampler_.forward(logits.first(vocab), request.random);
+            request.commit_tokens(1);
+            if (first == draft) return sampler_.forward(logits.last(vocab), request.random);
+            state.restore_recurrent(checkpoint_);
             return std::nullopt;
         }
         std::span<const int> run_decode(std::span<Sequence *const> batch) {
@@ -2868,6 +2912,17 @@ namespace minlm {
         ModelRunner runner_;
         const Tokenizer &tokenizer_;
         Tokens stop_;
+        bool ngram_;
+        static std::optional<int> draft_token(std::span<const int> history) {
+            // Longest suffix first, then the most recent earlier match.
+            for (size_t n = std::min<size_t>(12, history.size() / 2); n >= 3; --n) {
+                auto suffix = history.last(n);
+                for (size_t end = history.size() - 1; end >= n; --end)
+                    if (std::equal(suffix.begin(), suffix.end(), history.begin() + (end - n)))
+                        return history[end];
+            }
+            return std::nullopt;
+        }
         void finish(Sequence &request) {
             request.emit(request.utf8.push({}, true));
             scheduler_.finish(request);
@@ -2892,9 +2947,9 @@ namespace minlm {
 
     public:
         LLMEngine(BlockManager &pool, Decoder &model, const Tokenizer &tokenizer,
-                  Sampler &sampler, const Tokens &stop, size_t context, size_t max_active, size_t token_budget)
+                  Sampler &sampler, const Tokens &stop, size_t context, size_t max_active, size_t token_budget, bool ngram = false)
             : scheduler_(pool, context, max_active, token_budget), runner_(model, sampler),
-              tokenizer_(tokenizer), stop_(stop) {}
+              tokenizer_(tokenizer), stop_(stop), ngram_(ngram) {}
         Decoder &decoder() { return runner_.decoder(); }
         size_t context() const { return scheduler_.context(); }
         const EngineStats &stats() const { return scheduler_.stats(); }
@@ -2905,7 +2960,22 @@ namespace minlm {
         void cancel(const Request &request) { scheduler_.cancel(request); }
         bool step() {
             return scheduler_.schedule(
-                [&](Sequence &request, size_t count) {
+                [&](Sequence &request, size_t &count, size_t allowance) {
+                    if (ngram_ && request.completion_tokens && request.remaining > 1 && allowance >= 2 &&
+                        request.block_table.position() + 1 == request.tokens.size()) {
+                        auto draft = draft_token(request.tokens);
+                        if (draft && request.block_table.reserve_tokens(2) == 2) {
+                            count = 2;
+                            int first;
+                            auto bonus = runner_.verify(request, *draft, first);
+                            postprocess(request, first);
+                            if (bonus && !request.done) {
+                                request.commit_tokens(1);
+                                postprocess(request, *bonus);
+                            }
+                            return true;
+                        }
+                    }
                     if (!request.completion_tokens && request.received != Clock::time_point{}) {
                         if (!request.prefill_tokens) request.started = Clock::now();
                         request.prefill_tokens += count;
@@ -3066,7 +3136,7 @@ namespace minlm {
         size_t kv_mib = 0, batch_size = 0, batch_tokens = 32;
         std::string batch_file, image_file;
         std::optional<std::string> prompt;
-        bool stats = false, stdio = false, session_cache = true, warmup = true, thinking = false;
+        bool stats = false, stdio = false, session_cache = true, warmup = true, thinking = false, ngram = false;
         Sampling sampling;
         uint32_t seed = 42;
     };
@@ -3106,6 +3176,7 @@ namespace minlm {
                 result.thinking = name == "--thinking";
                 continue;
             }
+            if (name == "--ngram") { result.ngram = true; continue; }
             if (name == "--stdio" || name == "--stats" || name == "--no-session-cache" || name == "--no-warmup") {
                 if (name == "--stdio") result.stdio = true;
                 else if (name == "--stats") result.stats = true;
@@ -3149,7 +3220,9 @@ namespace minlm {
         }
         check(!result.memory_utilization || (!result.kv_mib && result.warmup),
               "--memory-utilization conflicts with --kv-mib and --no-warmup");
-        if (!result.batch_size) result.batch_size = result.stdio ? 1 : 4;
+        if (!result.batch_size) result.batch_size = result.stdio || result.ngram ? 1 : 4;
+        check(!result.ngram || (result.batch_size == 1 && result.sampling.temperature == 0),
+              "--ngram requires --batch-size 1 and --temperature 0");
         return result;
     }
 
@@ -3933,7 +4006,7 @@ namespace minlm {
                          "                       [--temperature T] [--top-p P] [--top-k K] [--seed N]\n"
                          "                       [--kv-mib N | --memory-utilization F]\n"
                          "                       [--stdio | --batch FILE|-] [--batch-size N] [--batch-tokens N] [--stats]\n"
-                         "                       [--no-session-cache] [--no-warmup] [--thinking | --no-thinking]\n"
+                         "                       [--no-session-cache] [--no-warmup] [--ngram] [--thinking | --no-thinking]\n"
                          "                       [--image FILE.ppm --prompt TEXT]\n"
                          "       minlm quantize INPUT_DIR OUTPUT_DIR --dtype int8\n"
                          "Chat commands: /reset and /quit. Batch input is one prompt per line.\n";
@@ -3976,6 +4049,12 @@ namespace minlm {
             BlockManager scratch(config.kv_layers, width, scratch_pages, false);
             LLMEngine warmup(scratch, *model, tokenizer, sampler, {}, chunk + 2, lanes, std::max(chunk, lanes));
             warmup.generate({Tokens(chunk, 1)}, 2, 42);
+            if (profile && opts.ngram && opts.batch_tokens >= 2) {
+                BlockTable state(scratch);
+                BlockTable::RecurrentState checkpoint;
+                state.reserve_tokens(2);
+                model->forward_prefill(state, std::array{1, 1}, true, &checkpoint);
+            }
             if (lanes > 1) warmup.generate(std::vector<Tokens>(lanes, Tokens{1}), 2, 42);
         }
         if (profile) {
@@ -3991,7 +4070,7 @@ namespace minlm {
         }
         BlockManager pool(config.kv_layers, width, static_cast<size_t>(pages), !hybrid);
         LLMEngine engine(pool, *model, tokenizer, sampler, chat_template.stop_tokens(),
-                         opts.context, opts.batch_size, opts.batch_tokens);
+                         opts.context, opts.batch_size, opts.batch_tokens, opts.ngram);
         if (opts.prompt) {
             auto image = RgbImage::load(utf8_path(opts.image_file));
             auto features = model->encode_image(std::move(image));

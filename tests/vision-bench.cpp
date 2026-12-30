@@ -20,9 +20,9 @@ public:
         prefill = decode = {};
     }
     std::span<const float> forward_prefill(BlockTable &state, std::span<const int> tokens,
-                                            bool need_logits) override {
+                                            bool need_logits, BlockTable::RecurrentState *checkpoint = nullptr) override {
         auto start = Clock::now();
-        auto logits = model_.forward_prefill(state, tokens, need_logits);
+        auto logits = model_.forward_prefill(state, tokens, need_logits, checkpoint);
         (generating_ ? decode : prefill) += Clock::now() - start;
         generating_ |= need_logits;
         return logits;

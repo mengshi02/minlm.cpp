@@ -1,3 +1,23 @@
+# minlm.cpp v1.2.0
+
+## Highlights
+
+- **Small-batch INT8 inference** shares weight conversions across tokens and avoids padding eligible batches of 5–8 tokens to 16. The kernels use portable C++20 and work with existing INT8 checkpoints.
+- **Experimental N-gram speculative decoding** uses the last 3–12 tokens to find one candidate in the request history. The model verifies it alongside the current token. Qwen3.5 can restore its recurrent state after a miss without repeating the forward pass.
+- **Regression testing** adds `python3 tests/ngram.py MODEL_DIR` to compare greedy output and decode throughput with speculation off and on.
+
+## Usage
+
+Add `--ngram --temperature 0 --batch-size 1` to try speculative decoding. It is off by default. Repetitive edits and tool calls may benefit, while other workloads can slow down. Floating-point rounding in batched inference can affect close token choices.
+
+## 中文摘要
+
+- **小批量 INT8 推理**在多个 Token 间复用权重转换结果，符合条件的 5～8 Token 批次无需补齐到 16。沿用标准 C++20，已有 INT8 模型无需重新量化。
+- **实验性 N-gram 投机解码**在请求历史中匹配最近 3～12 个 Token，每次验证一个候选。预测失败时，Qwen3.5 可恢复循环状态，无需重新计算。
+- 使用 `--ngram --temperature 0 --batch-size 1` 开启，默认关闭。重复性代码修改和工具调用可能受益，其他任务可能变慢。批量浮点运算的舍入差异可能影响分数接近的候选排序。
+
+[Build and usage](https://github.com/mengshi02/minlm.cpp/blob/v1.2.0/README.md) · [中文使用说明](https://github.com/mengshi02/minlm.cpp/blob/v1.2.0/README.zh-CN.md)
+
 # minlm.cpp v1.1.0
 
 ## Highlights
